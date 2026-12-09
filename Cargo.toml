@@ -1,0 +1,10 @@
+[package]
+name = "slip-stream"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+strsim = "0.11"
+toml = "1.2"
