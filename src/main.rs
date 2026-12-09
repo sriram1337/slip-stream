@@ -12,7 +12,8 @@ use slip_stream::summary::render;
 #[command(
     name = "slip-stream",
     version,
-    about = "Streaming SQL transformations from Postgres to Postgres"
+    about = "Streaming SQL transformations from Postgres to Postgres",
+    color = clap::ColorChoice::Never
 )]
 struct Cli {
     #[command(subcommand)]

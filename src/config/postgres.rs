@@ -181,8 +181,9 @@ fn password_env(
 fn contains_password(text: &str) -> bool {
     Url::parse(text).is_ok_and(|url| {
         url.password().is_some()
-            || url
-                .query_pairs()
+            || query_params(&url)
+                .unwrap_or_default()
+                .iter()
                 .any(|(key, _)| key == "password" || key == "sslpassword")
     })
 }
@@ -211,6 +212,20 @@ impl UrlParts {
     }
 }
 
+/// Query parameters decoded as libpq decodes them: `%XX` only, so `+` stays
+/// a plus sign. A parameter without `=` has an empty value.
+fn query_params(url: &Url) -> Result<Vec<(String, String)>, &'static str> {
+    url.query()
+        .unwrap_or("")
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            Ok((decode(key)?, decode(value)?))
+        })
+        .collect()
+}
+
 fn decode(text: &str) -> Result<String, &'static str> {
     percent_decode_str(text)
         .decode_utf8()
@@ -232,17 +247,19 @@ fn parse_url(text: &str) -> Result<UrlParts, &'static str> {
     let user = decode(url.username())?;
     let password = url.password().map(decode).transpose()?.map(Secret::new);
     let database = decode(raw_database)?;
-    let host = url.host_str().ok_or(NO_HOST)?.to_string();
+    // A percent-encoded host is how libpq names a Unix-socket folder.
+    let host = url.host_str().map(decode).transpose()?;
+    let params = query_params(&url)?
+        .into_iter()
+        .map(|(key, value)| (key, Secret::new(value)))
+        .collect();
+    let host = host.ok_or(NO_HOST)?;
     if user.is_empty() {
         return Err(NO_USER);
     }
     if database.is_empty() {
         return Err(NO_DATABASE);
     }
-    let params = url
-        .query_pairs()
-        .map(|(key, value)| (key.into_owned(), Secret::new(value.into_owned())))
-        .collect();
     Ok(UrlParts {
         user,
         host,
@@ -449,5 +466,39 @@ mod tests {
                 "line 1: [source.app] is missing required key `user`"
             ]
         );
+    }
+
+    #[test]
+    fn query_values_keep_plus_signs_as_libpq_does() {
+        let url = "postgres://u:pw@h/d?sslpassword=ab+cd&application_name=a+b%2Bc%20d&flag";
+        let (c, p) = conn(
+            "kind = \"postgres\"\nurl_env = \"DB_URL\"\n",
+            &[("DB_URL", url)],
+        );
+        assert!(p.is_empty(), "{p:?}");
+        let c = c.unwrap();
+        let params: Vec<(&str, &str)> = c
+            .params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.expose()))
+            .collect();
+        assert_eq!(
+            params,
+            [
+                ("sslpassword", "ab+cd"),
+                ("application_name", "a+b+c d"),
+                ("flag", "")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_percent_encoded_socket_host_is_decoded() {
+        let (c, p) = conn(
+            "kind = \"postgres\"\nurl_env = \"DB_URL\"\n",
+            &[("DB_URL", "postgres://u@%2Fvar%2Frun%2Fpostgresql/d")],
+        );
+        assert!(p.is_empty(), "{p:?}");
+        assert_eq!(c.unwrap().host, "/var/run/postgresql");
     }
 }

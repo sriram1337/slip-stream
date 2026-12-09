@@ -50,9 +50,11 @@ pub fn discover_models(ctx: &mut Ctx<'_>, dir: &Path, key_span: &Range<usize>) -
     let mut models = Vec::new();
     for file_name in names {
         let path = dir.join(&file_name);
+        // A `.sql` entry whose metadata cannot be read (a dangling symlink)
+        // stays a candidate, so reading it reports the problem.
         let is_candidate = !file_name.as_encoded_bytes().starts_with(b".")
-            && fs::metadata(&path).is_ok_and(|meta| meta.is_file())
-            && path.extension().is_some_and(|ext| ext == "sql");
+            && path.extension().is_some_and(|ext| ext == "sql")
+            && !matches!(fs::metadata(&path), Ok(meta) if !meta.is_file());
         if !is_candidate {
             continue;
         }
@@ -212,6 +214,29 @@ mod tests {
             problems,
             [format!(
                 "model file {d}/orders.sql cannot be read: Permission denied (os error 13)"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_dangling_model_symlink_is_reported_not_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().display();
+        fs::write(tmp.path().join("orders.sql"), "select 1").unwrap();
+        std::os::unix::fs::symlink(
+            tmp.path().join("gone.txt"),
+            tmp.path().join("customers.sql"),
+        )
+        .unwrap();
+        let (models, problems) = discover(tmp.path());
+        assert_eq!(
+            models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["orders"]
+        );
+        assert_eq!(
+            problems,
+            [format!(
+                "model file {d}/customers.sql cannot be read: No such file or directory (os error 2)"
             )]
         );
     }

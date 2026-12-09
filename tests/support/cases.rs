@@ -80,6 +80,21 @@ pub fn cases() -> Vec<Case> {
             expect: "line 13: [destination.search] must be a table",
         },
         Case {
+            name: "unnamed source section",
+            setup: |f| f.replace("[source.app]", "[source]"),
+            expect: "line 4: [source] needs a name: write it as [source.<name>]",
+        },
+        Case {
+            name: "unnamed jsonl destination section",
+            setup: |f| {
+                f.replace(
+                    DESTINATION_BLOCK,
+                    "[destination]\nkind = \"jsonl\"\npath = \"./out.jsonl\"\n",
+                )
+            },
+            expect: "line 12: [destination] needs a name: write it as [destination.<name>]",
+        },
+        Case {
             name: "invalid source name",
             setup: |f| f.replace("[source.app]", "[source.App]"),
             expect: "line 4: `App` is not a valid source name: use a lowercase letter, then lowercase letters, digits, or underscores, at most 63 characters",

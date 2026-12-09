@@ -214,6 +214,18 @@ fn single_entry<'a, 'i>(
         return None;
     }
     let entries = top.table(ctx, group)?.value;
+    // `[source]` holding settings directly: a likely slip, worth its own message.
+    let unnamed = entries
+        .get("kind")
+        .is_some_and(|kind| !matches!(kind.get_ref(), toml::de::DeValue::Table(_)));
+    if unnamed {
+        let span = top.key_span(group).unwrap_or(0..0);
+        ctx.report(
+            &span,
+            format!("[{group}] needs a name: write it as [{group}.<name>]"),
+        );
+        return None;
+    }
     let mut by_position: Vec<_> = entries.iter().collect();
     by_position.sort_by_key(|(key, _)| key.span().start);
     match by_position[..] {
