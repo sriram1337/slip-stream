@@ -6,6 +6,7 @@ rust-version = "1.100"
 publish = false
 
 [dependencies]
+clap = { version = "4.6", features = ["derive", "env"] }
 percent-encoding = "2.3"
 strsim = "0.11"
 toml = "1.2"

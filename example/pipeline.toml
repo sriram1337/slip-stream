@@ -1,0 +1,24 @@
+# An example slip-stream pipeline.
+#
+# Secrets never go in this file. Set them in the environment, then load it:
+#
+#   export APP_PG_PASSWORD='...'
+#   export SEARCH_DATABASE_URL='postgres://search:...@localhost:5432/search'
+#   cargo run -- run --config example/pipeline.toml
+#
+# Paths are relative to the folder holding this file.
+
+state_dir  = "./state"
+models_dir = "./models"
+
+[source.app]
+kind         = "postgres"
+host         = "db.internal"
+port         = 5432
+database     = "app"
+user         = "replicator"
+password_env = "APP_PG_PASSWORD"
+
+[destination.search]
+kind    = "postgres"
+url_env = "SEARCH_DATABASE_URL"
