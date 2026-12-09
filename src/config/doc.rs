@@ -178,7 +178,14 @@ impl<'a, 'i> Section<'a, 'i> {
 
     /// Reports `key` as missing, at the table's line when it has one.
     pub fn missing(&self, ctx: &mut Ctx<'_>, key: &str) {
-        let message = format!("{} is missing required key `{key}`", self.label);
+        self.report(
+            ctx,
+            format!("{} is missing required key `{key}`", self.label),
+        );
+    }
+
+    /// Reports a problem with the whole table, at its line when it has one.
+    pub fn report(&self, ctx: &mut Ctx<'_>, message: impl Into<String>) {
         match &self.span {
             Some(span) => ctx.report(span, message),
             None => ctx.report_general(message),
