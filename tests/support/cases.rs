@@ -1,0 +1,235 @@
+//! One case per kind of config mistake, each starting from `Fixture::valid()`.
+
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
+
+use super::{DESTINATION_BLOCK, Fixture, SOURCE_BLOCK};
+
+pub struct Case {
+    pub name: &'static str,
+    pub setup: fn(&mut Fixture),
+    /// The one problem expected; `{dir}` stands for the fixture's folder.
+    pub expect: &'static str,
+}
+
+pub fn cases() -> Vec<Case> {
+    vec![
+        Case {
+            name: "syntax error",
+            setup: |f| f.replace("[source.app]", "[source.app"),
+            expect: "line 4: TOML syntax error at column 12: unclosed table, expected `]`",
+        },
+        Case {
+            name: "unknown key with suggestion",
+            setup: |f| f.replace("password_env = ", "pasword_env = "),
+            expect: "line 10: unknown key `pasword_env` in [source.app] (did you mean `password_env`?)",
+        },
+        Case {
+            name: "unknown top-level key",
+            setup: |f| f.replace("state_dir  =", "colour = \"red\"\nstate_dir  ="),
+            expect: "line 1: unknown key `colour` in the config file",
+        },
+        Case {
+            name: "missing top-level key",
+            setup: |f| f.replace("state_dir  = \"./state\"\n", ""),
+            expect: "the config file is missing required key `state_dir`",
+        },
+        Case {
+            name: "missing key in a section",
+            setup: |f| f.replace("database     = \"app\"\n", ""),
+            expect: "line 4: [source.app] is missing required key `database`",
+        },
+        Case {
+            name: "missing kind",
+            setup: |f| f.replace("kind         = \"postgres\"\n", ""),
+            expect: "line 4: [source.app] is missing required key `kind`",
+        },
+        Case {
+            name: "wrong type",
+            setup: |f| f.replace("\"db.internal\"", "5"),
+            expect: "line 6: `host` in [source.app] must be a string",
+        },
+        Case {
+            name: "port out of range",
+            setup: |f| f.replace("= 5432", "= 70000"),
+            expect: "line 7: `port` in [source.app] must be a whole number from 1 to 65535",
+        },
+        Case {
+            name: "empty value",
+            setup: |f| f.replace("\"replicator\"", "\"\""),
+            expect: "line 9: `user` in [source.app] must not be empty",
+        },
+        Case {
+            name: "no source",
+            setup: |f| f.replace(SOURCE_BLOCK, ""),
+            expect: "no source configured: add a [source.<name>] section",
+        },
+        Case {
+            name: "two sources",
+            setup: |f| {
+                f.replace(
+                    DESTINATION_BLOCK,
+                    &format!("{DESTINATION_BLOCK}\n[source.billing]\nkind = \"postgres\"\n"),
+                )
+            },
+            expect: "line 16: only one source is allowed; found 2: [source.app], [source.billing]",
+        },
+        Case {
+            name: "entry is not a table",
+            setup: |f| f.replace(DESTINATION_BLOCK, "[destination]\nsearch = \"pg\"\n"),
+            expect: "line 13: [destination.search] must be a table",
+        },
+        Case {
+            name: "invalid source name",
+            setup: |f| f.replace("[source.app]", "[source.App]"),
+            expect: "line 4: `App` is not a valid source name: use a lowercase letter, then lowercase letters, digits, or underscores, at most 63 characters",
+        },
+        Case {
+            name: "unknown kind",
+            setup: |f| f.replace("kind    = \"postgres\"", "kind    = \"postgress\""),
+            expect: "line 13: unknown kind `postgress` in [destination.search] (did you mean `postgres`?); valid kinds: jsonl, postgres",
+        },
+        Case {
+            name: "mixed connection settings",
+            setup: |f| {
+                f.replace(
+                    "url_env = \"SEARCH_DATABASE_URL\"",
+                    "url_env = \"SEARCH_DATABASE_URL\"\nhost = \"pg\"",
+                )
+            },
+            expect: "line 12: [destination.search] mixes connection settings: use `url_env` alone, or `url`, or `host`, `database`, and `user`",
+        },
+        Case {
+            name: "no connection settings",
+            setup: |f| f.replace("url_env = \"SEARCH_DATABASE_URL\"\n", ""),
+            expect: "line 12: [destination.search] has no connection settings: set `url_env`, or `url`, or `host`, `database`, and `user`",
+        },
+        Case {
+            name: "password key",
+            setup: |f| {
+                f.replace(
+                    "password_env = \"APP_PG_PASSWORD\"",
+                    "password = \"hunter2\"",
+                )
+            },
+            expect: "line 10: `password` is not allowed in [source.app]: put the password in an environment variable and name it with `password_env`",
+        },
+        Case {
+            name: "password in url",
+            setup: |f| {
+                f.replace(
+                    "url_env = \"SEARCH_DATABASE_URL\"",
+                    "url = \"postgres://search:hunter2@pg.example.com/search\"",
+                )
+            },
+            expect: "line 14: the `url` in [destination.search] contains a password: put the password in an environment variable and name it with `password_env`",
+        },
+        Case {
+            name: "invalid env var name",
+            setup: |f| f.replace("\"APP_PG_PASSWORD\"", "\"APP-PG\""),
+            expect: "line 10: `password_env` in [source.app] is not a valid environment variable name",
+        },
+        Case {
+            name: "env var not set",
+            setup: |f| f.remove_env("APP_PG_PASSWORD"),
+            expect: "line 10: `password_env` in [source.app] names APP_PG_PASSWORD, which is not set",
+        },
+        Case {
+            name: "env var empty",
+            setup: |f| f.set_env("APP_PG_PASSWORD", ""),
+            expect: "line 10: `password_env` in [source.app] names APP_PG_PASSWORD, which is empty",
+        },
+        Case {
+            name: "env var not UTF-8",
+            setup: |f| f.set_env("APP_PG_PASSWORD", OsString::from_vec(vec![0x70, 0xff])),
+            expect: "line 10: `password_env` in [source.app] names APP_PG_PASSWORD, which is not valid UTF-8",
+        },
+        Case {
+            name: "url_env not postgres",
+            setup: |f| {
+                f.set_env(
+                    "SEARCH_DATABASE_URL",
+                    "mysql://search:pw-dst-91c2@pg.example.com/search",
+                )
+            },
+            expect: "line 14: SEARCH_DATABASE_URL (named by `url_env` in [destination.search]) is not a valid postgres:// URL",
+        },
+        Case {
+            name: "url_env without database",
+            setup: |f| {
+                f.set_env(
+                    "SEARCH_DATABASE_URL",
+                    "postgres://search:pw-dst-91c2@pg.example.com",
+                )
+            },
+            expect: "line 14: SEARCH_DATABASE_URL (named by `url_env` in [destination.search]) does not name a database",
+        },
+        Case {
+            name: "state_dir is a file",
+            setup: |f| f.write("state", ""),
+            expect: "line 1: `state_dir` {dir}/state is not a folder",
+        },
+        Case {
+            name: "state_dir cannot be created",
+            setup: |f| {
+                f.replace("\"./state\"", "\"./blocker/state\"");
+                f.write("blocker", "");
+            },
+            expect: "line 1: `state_dir` {dir}/blocker/state cannot be created: Not a directory (os error 20)",
+        },
+        Case {
+            name: "models_dir missing",
+            setup: |f| f.replace("\"./models\"", "\"./nope\""),
+            expect: "line 2: `models_dir` {dir}/nope does not exist",
+        },
+        Case {
+            name: "models_dir not a folder",
+            setup: |f| f.replace("\"./models\"", "\"./pipeline.toml\""),
+            expect: "line 2: `models_dir` {dir}/pipeline.toml is not a folder",
+        },
+        Case {
+            name: "invalid model name",
+            setup: |f| f.write("models/OrderLines.sql", "select 1"),
+            expect: "model file {dir}/models/OrderLines.sql has an invalid name: use a lowercase letter, then lowercase letters, digits, or underscores, at most 63 characters",
+        },
+        Case {
+            name: "model not UTF-8",
+            setup: |f| f.write("models/bad.sql", b"\xff"),
+            expect: "model file {dir}/models/bad.sql is not valid UTF-8",
+        },
+        Case {
+            name: "empty model",
+            setup: |f| f.write("models/blank.sql", " \n"),
+            expect: "model file {dir}/models/blank.sql is empty",
+        },
+        Case {
+            name: "no models",
+            setup: |f| {
+                f.remove("models/customers.sql");
+                f.remove("models/orders.sql");
+                f.write("models/README.md", "notes");
+            },
+            expect: "line 2: `models_dir` {dir}/models has no .sql files",
+        },
+        Case {
+            name: "jsonl folder missing",
+            setup: |f| {
+                f.replace(
+                    DESTINATION_BLOCK,
+                    "[destination.out]\nkind = \"jsonl\"\npath = \"./missing/changes.jsonl\"\n",
+                )
+            },
+            expect: "line 14: `path` {dir}/missing/changes.jsonl in [destination.out] is in a folder that does not exist",
+        },
+        Case {
+            name: "jsonl path is a folder",
+            setup: |f| {
+                f.replace(
+                    DESTINATION_BLOCK,
+                    "[destination.out]\nkind = \"jsonl\"\npath = \"./models\"\n",
+                )
+            },
+            expect: "line 14: `path` {dir}/models in [destination.out] is a folder",
+        },
+    ]
+}
