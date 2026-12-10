@@ -151,6 +151,23 @@ impl Running {
         self.child.id()
     }
 
+    /// Polls what the process has written to stdout until `pred` holds;
+    /// panics, showing it, after `timeout`.
+    pub fn wait_stdout(&self, pred: impl Fn(&str) -> bool, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let stdout = String::from_utf8_lossy(&self.stdout.lock().unwrap()).into_owned();
+            if pred(&stdout) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "stdout did not get what was expected within {timeout:?}:\n{stdout}"
+            );
+            thread::sleep(POLL);
+        }
+    }
+
     /// Sends SIGTERM and waits for the process to exit.
     pub fn stop(mut self) -> Output {
         if self.child.try_wait().unwrap().is_none() {

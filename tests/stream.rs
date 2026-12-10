@@ -5,9 +5,10 @@
 mod support;
 
 use std::fs;
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use slip_stream::engine::Timings;
@@ -543,10 +544,10 @@ fn a_quiet_tables_slot_moves_forward() {
     let progress = last_marker(&found);
     assert!(progress > commit, "progress {progress}, commit {commit}");
 
-    let deadline = std::time::Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + TIMEOUT;
     let confirmed = loop {
         let confirmed = confirmed_flush_lsn(server, "e2e_quiet");
-        if confirmed > commit || std::time::Instant::now() > deadline {
+        if confirmed > commit || Instant::now() > deadline {
             break confirmed;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -764,6 +765,39 @@ fn a_slot_made_before_its_publication() {
         );
         clean_exit(&running.stop());
     }
+}
+
+/// A source that takes the connection and never answers, so the run is
+/// still connecting when the signal comes.
+#[test]
+fn a_stop_during_startup_exits_0() {
+    // The kernel completes the handshake into the backlog; nothing ever
+    // reads or answers.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let server = PgServer::shared();
+    let mut f = StreamFixture::new(server, "e2e_startup", "e2e_startup", "e2e_startup");
+    f.replace(
+        &format!("port = {}", server.port),
+        &format!("port = {port}"),
+    );
+
+    let running = f.spawn();
+    // the signals are handled from before the summary
+    running.wait_stdout(
+        |stdout| stdout.contains("\n  models ") && stdout.ends_with('\n'),
+        TIMEOUT,
+    );
+    let signalled = Instant::now();
+    let out = running.stop();
+    let took = signalled.elapsed();
+
+    let stderr = clean_exit(&out);
+    assert_eq!(stderr, "info: stopped before streaming started\n");
+    assert!(took < Duration::from_secs(3), "took {took:?} to stop");
+    // locked before connecting, and nothing written
+    assert_eq!(fs::read(f.changes_path()).unwrap(), b"");
+    drop(silent);
 }
 
 #[test]

@@ -54,12 +54,11 @@ fn run(config: Option<PathBuf>) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    print!("{}", render(&pipeline));
     start(&pipeline)
 }
 
-/// Runs the loaded pipeline on a multi-thread runtime until SIGINT or
-/// SIGTERM.
+/// Prints the summary, then runs the pipeline on a multi-thread runtime
+/// until SIGINT or SIGTERM.
 fn start(pipeline: &Pipeline) -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -71,21 +70,24 @@ fn start(pipeline: &Pipeline) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let outcome = runtime.block_on(async {
-        // Listening from before startup: a signal that arrives while
-        // connecting stops the stream cleanly as soon as it starts.
-        let stop = match stop_signal() {
-            Ok(stop) => stop,
-            Err(error) => return Err(format!("cannot listen for SIGINT and SIGTERM: {error}")),
-        };
-        run_pipeline(pipeline, Timings::default(), stop)
-            .await
-            .map_err(|error| error.to_string())
-    });
+    // Handled from before the summary, so a signal at any point after it
+    // stops the run cleanly.
+    let stop = match runtime.block_on(async { stop_signal() }) {
+        Ok(stop) => stop,
+        Err(error) => {
+            eprintln!("error: cannot listen for SIGINT and SIGTERM: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    print!("{}", render(pipeline));
+    let outcome = runtime.block_on(run_pipeline(pipeline, Timings::default(), stop));
+    // Nothing is left to wait for: a stop while connecting may leave a
+    // connection attempt behind, such as a name lookup on a blocking thread.
+    runtime.shutdown_background();
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("error: {message}");
+        Err(error) => {
+            eprintln!("error: {error}");
             ExitCode::from(1)
         }
     }
