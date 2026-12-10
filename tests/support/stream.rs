@@ -1,15 +1,17 @@
 //! A pipeline folder whose source is a throwaway server, ways to run the
-//! binary on it, and ways to watch its change file and replication slot.
+//! binary on it, ways to watch its change file and replication slot, a replay
+//! of the change file, and a seeded random number generator.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::{Deref, DerefMut};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use slip_stream::position::Position;
@@ -168,6 +170,18 @@ impl Running {
         }
     }
 
+    /// Kills the process with SIGKILL, as a crash would, and reaps it.
+    /// Panics, showing its stderr, if it had already exited by itself.
+    pub fn kill(mut self) {
+        if let Some(status) = self.child.try_wait().unwrap() {
+            panic!(
+                "slip-stream (pid {}) exited by itself, {status}, before it was killed",
+                self.child.id()
+            );
+        }
+        // dropping it kills and reaps it
+    }
+
     /// Sends SIGTERM and waits for the process to exit.
     pub fn stop(mut self) -> Output {
         if self.child.try_wait().unwrap().is_none() {
@@ -282,8 +296,10 @@ pub fn wait_for(
             for line in bytes[..complete].split_inclusive(|&b| b == b'\n') {
                 if header {
                     let value = serde_json::from_slice(line).unwrap_or_else(|error| {
+                        // A correct restart rewrites a tail it cut with the
+                        // same lines, so the offset stays at a line's start.
                         panic!(
-                            "{} has a line that is not JSON ({error}): {}",
+                            "{} has a line that is not JSON ({error}), or a restart cut lines already read and wrote others in their place: {}",
                             path.display(),
                             String::from_utf8_lossy(line)
                         )
@@ -398,5 +414,197 @@ impl Drop for Slot {
             }
             thread::sleep(Duration::from_millis(50));
         }
+    }
+}
+
+/// The change file's lines after the header, up to and including its last
+/// marker: its complete transactions. What follows the last marker is a
+/// transaction that a stop or a crash cut short, which the next start
+/// removes. A line counts only once its `\n` is written. Markers are told
+/// by how slip-stream starts them, which is quicker than parsing each line.
+pub fn complete_lines(path: &Path) -> Vec<String> {
+    let bytes =
+        fs::read(path).unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    let mut lines = Vec::new();
+    let mut end = 0;
+    for line in bytes.split_inclusive(|&b| b == b'\n').skip(1) {
+        let Some(line) = line.strip_suffix(b"\n") else {
+            break;
+        };
+        let line = String::from_utf8(line.to_vec())
+            .unwrap_or_else(|_| panic!("{} has a line that is not UTF-8", path.display()));
+        let marker = line.starts_with(r#"{"commit":"#) || line.starts_with(r#"{"progress":"#);
+        lines.push(line);
+        if marker {
+            end = lines.len();
+        }
+    }
+    lines.truncate(end);
+    lines
+}
+
+/// Replays the change file's complete transactions onto an empty table.
+/// Returns the rows by key, and the commit markers' positions in file order.
+/// A row's values are in table order, each as `::text` gives it, `None` for
+/// NULL; a key is its columns' values joined by `,`.
+pub fn replay(path: &Path) -> (BTreeMap<String, Vec<Option<String>>>, Vec<Position>) {
+    let mut rows = BTreeMap::new();
+    let mut commits = Vec::new();
+    for line in complete_lines(path) {
+        let value: Value = serde_json::from_str(&line).unwrap_or_else(|error| {
+            panic!(
+                "{} has a line that is not JSON ({error}): {line}",
+                path.display()
+            )
+        });
+        if let Some(commit) = value.get("commit") {
+            let position = commit.as_str().and_then(|text| text.parse().ok());
+            commits.push(
+                position.unwrap_or_else(|| panic!("a commit marker without a position: {line}")),
+            );
+            continue;
+        }
+        if value.get("progress").is_some() {
+            continue;
+        }
+        let fields = members(&line);
+        let field = |name: &str| {
+            fields
+                .iter()
+                .find(|(field, _)| field == name)
+                .map(|(_, text)| *text)
+                .unwrap_or_else(|| panic!("a change line without {name}: {line}"))
+        };
+        match value["op"].as_str() {
+            Some("upsert") => {
+                rows.insert(key_text(field("key")), values(field("row")));
+            }
+            Some("delete") => {
+                rows.remove(&key_text(field("key")));
+            }
+            Some("truncate") => rows.clear(),
+            _ => panic!(
+                "{} has a line that is neither a change nor a marker: {line}",
+                path.display()
+            ),
+        }
+    }
+    (rows, commits)
+}
+
+/// A key object's values as text, joined by `,`.
+fn key_text(object: &str) -> String {
+    let values: Vec<String> = values(object)
+        .into_iter()
+        .map(|value| value.unwrap_or_else(|| panic!("a key with a null: {object}")))
+        .collect();
+    values.join(",")
+}
+
+/// An object's values in the order written, each as `::text` gives it:
+/// numbers as written, `true` and `false`, strings as they are, and `None`
+/// for `null`.
+fn values(object: &str) -> Vec<Option<String>> {
+    members(object)
+        .into_iter()
+        .map(|(_, text)| match serde_json::from_str(text).unwrap() {
+            Value::Null => None,
+            Value::Bool(b) => Some(b.to_string()),
+            Value::Number(n) => Some(n.to_string()),
+            Value::String(s) => Some(s),
+            other => panic!("{other} is not a column's value, in {object}"),
+        })
+        .collect()
+}
+
+/// The members of a JSON object in the order written, each with its value's
+/// text. `serde_json`'s maps sort members by name, but a row's columns are
+/// in table order. The object must be valid JSON.
+fn members(object: &str) -> Vec<(String, &str)> {
+    // The length of the JSON value `text` starts with.
+    fn value_len(text: &str) -> usize {
+        let mut values = serde_json::Deserializer::from_str(text).into_iter::<Value>();
+        match values.next() {
+            Some(Ok(_)) => values.byte_offset(),
+            _ => panic!("not a JSON value: {text}"),
+        }
+    }
+    fn not_object(object: &str) -> ! {
+        panic!("not a JSON object: {object}")
+    }
+    let mut rest = object
+        .strip_prefix('{')
+        .unwrap_or_else(|| not_object(object))
+        .trim_start();
+    let mut out = Vec::new();
+    while !rest.starts_with('}') {
+        let len = value_len(rest);
+        let name: String =
+            serde_json::from_str(&rest[..len]).unwrap_or_else(|_| not_object(object));
+        rest = rest[len..]
+            .trim_start()
+            .strip_prefix(':')
+            .unwrap_or_else(|| not_object(object))
+            .trim_start();
+        let len = value_len(rest);
+        out.push((name, &rest[..len]));
+        rest = rest[len..].trim_start();
+        rest = rest.strip_prefix(',').unwrap_or(rest).trim_start();
+    }
+    out
+}
+
+/// xorshift64*: a small random number generator whose seed is printed, so a
+/// failing run can be repeated with `SLIP_STREAM_TEST_SEED`.
+pub struct Rng(u64);
+
+impl Rng {
+    /// Seeded from `SLIP_STREAM_TEST_SEED`, else from the time. Prints the
+    /// seed, and returns it too, for failure messages.
+    pub fn from_env() -> (Rng, u64) {
+        let seed = match env::var("SLIP_STREAM_TEST_SEED") {
+            Ok(text) => text
+                .parse()
+                .unwrap_or_else(|_| panic!("SLIP_STREAM_TEST_SEED is not a whole number")),
+            Err(_) => SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64,
+        };
+        eprintln!("seed {seed}: set SLIP_STREAM_TEST_SEED={seed} to repeat this run");
+        (Rng::new(seed), seed)
+    }
+
+    pub fn new(seed: u64) -> Rng {
+        // One splitmix64 step spreads the seed's bits, so nearby seeds give
+        // unrelated runs. xorshift never leaves a zero state.
+        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        Rng((z ^ (z >> 31)).max(1))
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// A number in `0..n`.
+    pub fn below(&mut self, n: u64) -> u64 {
+        self.next_u64() % n
+    }
+
+    /// A number in `low..=high`.
+    pub fn range(&mut self, low: i64, high: i64) -> i64 {
+        low + self.below((high - low + 1) as u64) as i64
+    }
+
+    /// True one time in `n`.
+    pub fn one_in(&mut self, n: u64) -> bool {
+        self.below(n) == 0
     }
 }
