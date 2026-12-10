@@ -13,6 +13,7 @@ toml = "1.2"
 url = "2.5"
 arrow-array = "60"
 arrow-schema = "60"
+bytes = "1"
 
 [dev-dependencies]
 tempfile = "3.27"
