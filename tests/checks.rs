@@ -580,3 +580,27 @@ fn passing_checks_give_the_key_and_the_stream_identity() {
     assert_eq!(identity.timeline, 1);
     assert_eq!(identity.confirmed, confirmed_flush_lsn(server, "s_ident"));
 }
+
+/// Under `standard_conforming_strings = off`, `'back\slash'` would mean
+/// `backslash`; the checks' literals must find the table either way.
+#[test]
+fn a_table_name_with_a_backslash_is_found_without_standard_conforming_strings() {
+    let server = PgServer::shared();
+    setup(
+        server,
+        &format!(
+            r#"create role scs_off login replication password '{PG_PASSWORD}';
+               alter role scs_off set standard_conforming_strings = off;
+               create table "back\slash" (id bigint primary key, n int);"#
+        ),
+    );
+    // a TOML string, so the backslash is escaped
+    let mut f = StreamFixture::new(server, r"back\\slash", "s_backslash", "s_backslash");
+    f.replace("user = \"postgres\"", "user = \"scs_off\"");
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    // past the table checks, at the publication
+    assert!(
+        stderr.contains("publication s_backslash does not exist"),
+        "{stderr}"
+    );
+}

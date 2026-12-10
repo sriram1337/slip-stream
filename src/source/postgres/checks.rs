@@ -259,9 +259,16 @@ impl fmt::Display for CheckError {
 
 impl std::error::Error for CheckError {}
 
-/// `text` as an SQL string literal.
+/// `text` as an SQL string literal that means `text` whether
+/// `standard_conforming_strings` is on or off: `'…'` with each `'` doubled,
+/// or, when `text` holds a backslash, `E'…'` with each `\` doubled too.
 pub fn sql_literal(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+    let quoted = text.replace('\'', "''");
+    if text.contains('\\') {
+        format!("E'{}'", quoted.replace('\\', r"\\"))
+    } else {
+        format!("'{quoted}'")
+    }
 }
 
 /// S4: the server must be Postgres 14 or later.
@@ -724,9 +731,16 @@ mod tests {
     }
 
     #[test]
-    fn sql_literals_double_inner_quotes() {
+    fn sql_literals_read_the_same_whatever_standard_conforming_strings_is() {
         assert_eq!(sql_literal("orders"), "'orders'");
+        // a quote is doubled
         assert_eq!(sql_literal("o'brien''s"), "'o''brien''''s'");
+        // a backslash makes an escape string, with the backslash doubled
+        assert_eq!(sql_literal(r"back\slash"), r"E'back\\slash'");
+        assert_eq!(sql_literal(r"\\"), r"E'\\\\'");
+        // both: each is doubled
+        assert_eq!(sql_literal(r"o'b\c"), r"E'o''b\\c'");
+        assert_eq!(sql_literal(r"\'"), r"E'\\'''");
     }
 
     #[test]
