@@ -1,6 +1,8 @@
 #![allow(dead_code)] // each test crate uses a different part of this module
 
 pub mod cases;
+pub mod pg;
+pub mod stream;
 
 pub use slip_stream::config::*;
 
@@ -8,6 +10,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Output;
 
 use tempfile::TempDir;
 
@@ -15,7 +18,7 @@ pub const SOURCE_PASSWORD: &str = "pw-src-7f3a";
 pub const DEST_URL: &str =
     "postgres://search:pw-dst-91c2@pg.example.com:5432/search?sslmode=require";
 /// Every secret a fixture or case sets; none may appear in any output.
-pub const SECRETS: &[&str] = &["pw-src-7f3a", "pw-dst-91c2", "hunter2"];
+pub const SECRETS: &[&str] = &["pw-src-7f3a", "pw-dst-91c2", "hunter2", pg::PG_PASSWORD];
 
 pub const VALID_CONFIG: &str = r#"state_dir  = "./state"
 models_dir = "./models"
@@ -143,5 +146,17 @@ impl Fixture {
     /// Replaces `{dir}` in `text` with the fixture's folder.
     pub fn expand(&self, text: &str) -> String {
         text.replace("{dir}", &self.dir.display().to_string())
+    }
+}
+
+/// Asserts that no secret in `SECRETS` appears in `out`'s stdout or stderr.
+pub fn assert_no_secrets(out: &Output) {
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    for secret in SECRETS {
+        assert!(!stdout.contains(secret), "{secret} in stdout: {stdout}");
+        assert!(!stderr.contains(secret), "{secret} in stderr: {stderr}");
     }
 }

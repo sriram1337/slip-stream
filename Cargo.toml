@@ -14,6 +14,9 @@ url = "2.5"
 arrow-array = "60"
 arrow-schema = "60"
 bytes = "1"
+pgwire-replication = "0.5"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
 
 [dev-dependencies]
+postgres = "0.19"
 tempfile = "3.27"
