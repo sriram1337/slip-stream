@@ -481,7 +481,8 @@ shared publication are ignored.
   past it, slip-stream stops with F4. If the file has no position yet, which
   means it is new, slip-stream starts at the slot's position.
 - **Skipping.** Transactions whose end position is at or before the file's
-  position are skipped entirely. After a crash between the flush and the
+  position are skipped entirely. The engine tells them apart by their begin
+  position, as the source contract below describes. After a crash between the flush and the
   confirmation, the file can be ahead of the slot. That is expected, and the
   file's position can be confirmed right away.
 
@@ -538,14 +539,30 @@ through an opaque, ordered position type.
 ### Source contract
 
 - The engine asks the source for changes after a given position, or from the
-  start of the source's stream when there is none.
+  start of the source's stream when there is none. The source may still yield
+  transactions at or before that position, and the engine skips them.
 - In commit order, the source yields, for each transaction: its begin (commit
-  time and end position), change batches for the tracked table, truncates, and
-  its commit (end position). Between transactions it may also yield progress
-  (a position).
+  time and a begin position), change batches for the tracked table, truncates,
+  and its commit (end position). Between transactions it may also yield
+  progress (a position).
+- Positions follow three rules, which the engine's skipping depends on:
+  - a transaction's begin position is at or after the previous transaction's
+    end, and strictly before its own end (for Postgres, the start of the
+    commit record);
+  - end positions strictly increase;
+  - after progress at a position, every transaction still to come has a begin
+    position at or after it.
+- The engine skips a transaction when its begin position is below the
+  destination's position. The begin position is used because the engine has
+  to decide before the transaction's changes arrive, and the end is only known
+  at its commit. A source that gave the end position at the begin would have
+  its last written transaction written again after every restart.
 - The engine tells the source when a position is durable. The source treats
-  nothing as consumed until then.
+  nothing as consumed until then. On a clean stop, the engine asks the source
+  to deliver its last confirmation before closing.
 - The source owns its own startup checks.
+- In code, the contract is the `Source` trait. Only the code that picks a
+  source by its configured kind names a particular source.
 
 ### Arrow change format
 
