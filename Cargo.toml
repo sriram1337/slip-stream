@@ -11,6 +11,8 @@ percent-encoding = "2.3"
 strsim = "0.11"
 toml = "1.2"
 url = "2.5"
+arrow-array = "60"
+arrow-schema = "60"
 
 [dev-dependencies]
 tempfile = "3.27"
