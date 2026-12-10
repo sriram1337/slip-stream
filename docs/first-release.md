@@ -23,35 +23,46 @@ how we know it is done. How it is built is decided in that slice's brainstorm.
 | # | Slice | Delivers | Done when |
 |---|---|---|---|
 | 1.1 | Project skeleton and configuration | The Rust project and one binary. A configuration file names sources, destinations, and the state directory. Model files load from a directory. Secrets come from the environment. | The binary starts from a configuration file and reports the pipeline it loaded. Each kind of configuration mistake gets a clear message. |
-| 1.2 | Live changes from Postgres to a file | The engine follows one Postgres table through logical replication and writes each insert, update, and delete as a JSON line. This sets the first form of the source contract, the Arrow change format, and the destination contract. The table is named in configuration for now. | Every change to the table appears in the file, in commit order, with its key. |
+| 1.2 | Live changes from Postgres to a file | The engine follows one Postgres table through logical replication and writes each insert, update, and delete as a JSON line. This sets the first form of the source contract, the Arrow change format, and the destination contract. The table, publication, and replication slot are named in configuration for now. The source's owner creates the publication and slot by following a setup guide. slip-stream checks them at startup and never creates or changes anything on the source. After a stop or crash, the file resumes from where it ends. | Every change to the table appears in the file once, in commit order, with its key, including across kills and restarts. |
 | 1.3 | Postgres destination | The engine creates the destination table and applies keyed upserts and deletes to a second Postgres. | Live changes to the source table show up in the destination table. Applying the same changes twice gives the same result. |
-| 1.4 | Initial snapshot and handoff | Rows that already exist are copied first. Live changes then follow from exactly where the snapshot ended. | Starting against a table that is being written to gives a destination with no missing rows and no duplicates. |
+| 1.4 | Initial snapshot and handoff | Rows that already exist are copied first. Live changes then follow without a gap. The slot already exists before the snapshot, because slip-stream does not create slots, so changes are replayed from the slot's position over the snapshot. Some rows briefly show older values while the replay catches up. | Starting against a table that is being written to gives a destination with no missing rows and no duplicates. |
 | 1.5 | Comparison test harness | A repeatable test that runs random inserts, updates, and deletes against the source, then compares the destination with the source. | The harness passes for a whole-table copy. It fails when a change is deliberately dropped. |
-| 1.6 | SQL models on one table | Model files replace the configured table list. A model selects columns, computes expressions, and filters with `WHERE` over one table. DataFusion parses and checks the SQL. The output key comes from the table's primary key. A pipeline can hold several models. | The harness passes for filtered and reshaped models, including rows that move into and out of a filter. Unsupported SQL is refused at startup with a message naming the model and the construct. |
+| 1.6 | SQL models on one table | Model files replace the configured table list. A model selects columns, computes expressions, and filters with `WHERE` over one table. DataFusion parses and checks the SQL. The output key comes from the table's key: its primary key, or its replica identity index. A pipeline can hold several models. | The harness passes for filtered and reshaped models, including rows that move into and out of a filter. Unsupported SQL is refused at startup with a message naming the model and the construct. |
 | 1.7 | Postgres type coverage | A defined mapping from Postgres types to Arrow and back. Common types are covered fully. All other types travel as text and are restored at a Postgres destination. | A table with a column of every listed type arrives with identical values, including NULLs and extreme values. |
-| 1.8 | Restart and crash recovery | A local state store (redb behind the storage interface) records the source position. The engine resumes from it after a restart. It confirms progress to the source only after the destination has the data. | The harness passes with the process killed at random points and restarted. |
+| 1.8 | Restart and crash recovery | A local state store (redb behind the storage interface) for engine state, saved together with the source position. Since slice 1.2, each destination already reports the position it durably holds, and progress is confirmed to the source only after that. This slice adds the state store that later slices need for mirrors. | The harness passes with the process killed at random points and restarted. |
 | 1.9 | Lag measurement | Lag per model, measured from source commit to destination commit, reported in the logs. | Reported lag matches the lag the harness measures independently. |
 
 Known limit until slice 2.1: Postgres leaves unchanged large values out of
 update messages, and the engine has no local copy to fill them in yet. Tables
-with large column values need `REPLICA IDENTITY FULL` until table mirrors
-exist.
+with columns that can hold large values (text, jsonb, bytea, and similar) must
+be `REPLICA IDENTITY FULL` until table mirrors exist. slip-stream refuses other
+tables at startup. Stopping in the middle of the stream instead would leave it
+stuck on the same change after every restart. `FULL` needs a primary key, so
+until 2.1 these tables need one. A replica identity index alone is not enough.
 
-Carried into slice 1.2: when the Postgres client library arrives, connection
-strings are handed to its parser instead of slip-stream's own URL parsing from
-slice 1.1. slip-stream keeps only its secret rules: a `url` written in the
-config file must not carry a password, and no connection value is ever printed.
-The summary's `user@host:port/database` comes from the library's parsed result,
-so it shows what the client will actually use. Load errors keep their line
-numbers but use slip-stream's own message, not the library's error text, unless
-that text is known never to repeat the value. The rule that a URL must name a
-user, host, and database goes away, and the library's defaults apply.
+Known limits with no slice yet:
+
+- Tables with neither a primary key nor a replica identity index are not
+  supported. They are common at real companies and need their own design,
+  probably insert-only with a generated key.
+- Partitioned tables and partitions are not supported.
+- A publication that filters a table's rows or columns is refused, because a
+  destination must be a copy of the whole table.
+
+Known limit until slice 4.6: after a failover or a restore of the source, a
+pipeline must start over with a new slot and a new file. slip-stream detects
+both cases and refuses to continue, rather than skip changes.
+
+Connection strings: the plan to hand them to the client library's parser was
+dropped in slice 1.2. The replication client has no parser, and
+`tokio-postgres`'s parser rejects `sslmode=verify-full`. slip-stream keeps its
+own parser. See `docs/specs/2026-12-09-slice-1-2-live-changes-design.md`.
 
 ## 2. Joins with on-disk state
 
 | # | Slice | Delivers | Done when |
 |---|---|---|---|
-| 2.1 | Table mirrors | Each source table a model reads is mirrored on disk, keyed by primary key and trimmed to the columns models use. The mirror is filled by the snapshot, kept current by live changes, and saved together with the source position. It supplies old row values, which removes the `REPLICA IDENTITY FULL` limit. | After random changes and random kills, each mirror equals its source table. Single-table models pass the harness with default replica identity. |
+| 2.1 | Table mirrors | Each source table a model reads is mirrored on disk, keyed by the table's key and trimmed to the columns models use. The mirror is filled by the snapshot, kept current by live changes, and saved together with the source position. It supplies old row values, which removes the `REPLICA IDENTITY FULL` limit. | After random changes and random kills, each mirror equals its source table. Single-table models pass the harness with default replica identity. |
 | 2.2 | Join-key indexes | Indexes over mirrors by join-key columns, with a key encoding that preserves order. An index is updated in the same commit as its mirror. | Looking up a join key returns exactly the matching rows after random changes and random kills. |
 | 2.3 | Two-table inner join | A model can join two tables on equality. A change on either side finds its matches through the index and produces the right upserts and deletes. The output key is derived from both tables' keys. | The harness passes for inner joins with changes on both sides, including changed join keys and deletes. |
 | 2.4 | Left joins | Left joins between two tables, including rows that move between matched and unmatched. | The harness passes for left joins, including the first match arriving and the last match leaving. |
@@ -83,7 +94,7 @@ user, host, and database goes away, and the library's defaults apply.
 | 4.7 | Source schema changes | Defined behavior for added, dropped, renamed, and retyped columns and tables. The working assumption is that changes touching no model are ignored and the rest stop the affected models with a clear error. | Each kind of schema change produces its defined behavior. |
 | 4.8 | Metrics and health | A metrics endpoint with lag per model, change rates, state size, backfill progress, and replication slot lag. A health check. | The metrics agree with the benchmark's own measurements. |
 | 4.9 | Model check command | A command that validates the configuration and every model against the live source without running the pipeline. It reports the state each model will need. | Every model error that would stop startup is reported by the check first. |
-| 4.10 | Packaging and getting started | Release binaries, a container image, an example pipeline, and a quick-start guide that covers source setup on managed Postgres. | Following the guide on a clean machine gives a running pipeline against a managed Postgres. |
+| 4.10 | Packaging and getting started | Release binaries, a container image, an example pipeline, and a quick-start guide that covers source setup on managed Postgres, building on the source-setup guide from slice 1.2. | Following the guide on a clean machine gives a running pipeline against a managed Postgres. |
 | 4.11 | Soak test and release | A 24-hour run with random changes, kills, and outages. | The run ends with no divergence and no memory growth, and the targets are still met. |
 
 ## Decisions waiting in slices
