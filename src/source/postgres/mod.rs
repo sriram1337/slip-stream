@@ -23,6 +23,9 @@ use crate::position::Position;
 const CONFIRM_WAIT: Duration = Duration::from_secs(2);
 const CONFIRM_POLL: Duration = Duration::from_millis(50);
 
+/// How long connecting and the startup checks may take together.
+const CONNECT_LIMIT: Duration = Duration::from_secs(30);
+
 /// A checked replication session on a Postgres source. It holds the client,
 /// whose settings hold the password, so it has no `Debug`.
 pub struct PostgresSource {
@@ -45,8 +48,16 @@ pub struct PostgresSource {
 impl PostgresSource {
     /// Connects and runs the startup checks over the one replication
     /// session, in the order server, table, publication, slot. It runs only
-    /// `IDENTIFY_SYSTEM`, `SHOW`, and `SELECT`s on the catalog.
+    /// `IDENTIFY_SYSTEM`, `SHOW`, and `SELECT`s on the catalog. Gives up
+    /// with S1 if all of it takes longer than 30 s.
     pub async fn connect(config: &PostgresSourceConfig) -> Result<PostgresSource, CheckError> {
+        connect_within(config, CONNECT_LIMIT).await
+    }
+
+    /// `connect` without its time limit.
+    async fn connect_and_check(
+        config: &PostgresSourceConfig,
+    ) -> Result<PostgresSource, CheckError> {
         let at = Endpoint::from(&config.conn);
         let fail = |error| classify_connect(error, &at);
         let mut client = ReplicationClient::connect_gated(replication_config(config))
@@ -131,6 +142,31 @@ impl PostgresSource {
 
     fn stream_error(&self, error: PgWireError) -> StreamError {
         stream_error(error, &self.endpoint, &self.slot, &self.publication)
+    }
+}
+
+/// `PostgresSource::connect`, giving up with S1 after `limit`. Without it, a
+/// host that takes the connection and never answers, such as a stuck
+/// pooler, or a check query that stalls, would hold startup forever.
+async fn connect_within(
+    config: &PostgresSourceConfig,
+    limit: Duration,
+) -> Result<PostgresSource, CheckError> {
+    match tokio::time::timeout(limit, PostgresSource::connect_and_check(config)).await {
+        Ok(connected) => connected,
+        Err(_) => Err(CheckError::CannotConnect {
+            at: Endpoint::from(&config.conn),
+            reason: no_answer(limit),
+        }),
+    }
+}
+
+/// Why connecting gave up after `limit`.
+fn no_answer(limit: Duration) -> String {
+    if limit.subsec_nanos() == 0 {
+        format!("no answer within {} s", limit.as_secs())
+    } else {
+        format!("no answer within {} ms", limit.as_millis())
     }
 }
 
@@ -242,7 +278,57 @@ fn stream_error(error: PgWireError, at: &Endpoint, slot: &str, publication: &str
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
+
     use super::*;
+    use crate::config::{PostgresConn, Secret, SecretFrom, TableName, Tls};
+
+    /// A host that takes the connection and never answers, like a stuck
+    /// pooler, is S1 once the limit passes, and the run can exit.
+    #[tokio::test]
+    async fn a_source_that_never_answers_is_s1_after_the_limit() {
+        // The kernel completes the handshake into the backlog; nothing
+        // ever reads or answers.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let config = PostgresSourceConfig {
+            conn: PostgresConn {
+                user: "rep".into(),
+                host: "127.0.0.1".into(),
+                port,
+                database: "app".into(),
+                password: Some(Secret::new("s3cret".into())),
+                tls: Tls::default(),
+                application_name: None,
+                secret_from: SecretFrom::PasswordEnv("PW".into()),
+            },
+            table: TableName::parse("public.orders").unwrap(),
+            publication: "pub_a".into(),
+            slot: "slot_a".into(),
+        };
+
+        let started = Instant::now();
+        let connecting = connect_within(&config, Duration::from_millis(200));
+        let connected = tokio::time::timeout(Duration::from_secs(5), connecting)
+            .await
+            .expect("connecting gave up within 5 s");
+        let elapsed = started.elapsed();
+
+        let Err(error) = connected else {
+            panic!("connected to a listener that never answers");
+        };
+        assert!(matches!(error, CheckError::CannotConnect { .. }), "{error}");
+        assert_eq!(
+            error.to_string(),
+            format!("cannot connect to rep@127.0.0.1:{port}/app: no answer within 200 ms")
+        );
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn the_connect_limit_is_30_s() {
+        assert_eq!(no_answer(CONNECT_LIMIT), "no answer within 30 s");
+    }
 
     fn at() -> Endpoint {
         Endpoint {
