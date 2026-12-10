@@ -90,6 +90,15 @@ impl Drop for Running {
     }
 }
 
+/// Loads `f`'s pipeline and runs the source's checks in this process, as
+/// `slip-stream run` would; panics if they fail.
+fn connect(f: &StreamFixture) -> PostgresSource {
+    let pipeline = f.load().unwrap();
+    let SourceKind::Postgres(config) = &pipeline.source.kind;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(PostgresSource::connect(config)).unwrap()
+}
+
 /// The slot's `confirmed_flush_lsn`.
 fn confirmed_flush_lsn(server: &PgServer, slot: &str) -> Position {
     let text: String = server
@@ -537,12 +546,7 @@ fn passing_checks_give_the_key_and_the_stream_identity() {
          create publication s_ident for table s_ident;",
     );
     let _slot = Slot::logical(server, "s_ident");
-    let f = StreamFixture::new(server, "s_ident", "s_ident", "s_ident");
-    let pipeline = f.load().unwrap();
-    let SourceKind::Postgres(config) = &pipeline.source.kind;
-
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let source = runtime.block_on(PostgresSource::connect(config)).unwrap();
+    let source = connect(&StreamFixture::new(server, "s_ident", "s_ident", "s_ident"));
 
     let table = source.table();
     let oid: u32 = server
@@ -603,4 +607,26 @@ fn a_table_name_with_a_backslash_is_found_without_standard_conforming_strings() 
         stderr.contains("publication s_backslash does not exist"),
         "{stderr}"
     );
+}
+
+/// Postgres identifies rows by an index's key columns only, never by its
+/// INCLUDE columns.
+#[test]
+fn include_columns_are_not_part_of_the_key() {
+    let server = PgServer::shared();
+    setup(
+        server,
+        "create table s_cover_pk (id bigint, note text, primary key (id) include (note));
+         alter table s_cover_pk replica identity full;
+         create publication s_cover_pk for table s_cover_pk;
+         create table s_cover_ri (a int not null, b int);
+         create unique index s_cover_ri_a on s_cover_ri (a) include (b);
+         alter table s_cover_ri replica identity using index s_cover_ri_a;
+         create publication s_cover_ri for table s_cover_ri;",
+    );
+    for (table, key) in [("s_cover_pk", "id"), ("s_cover_ri", "a")] {
+        let _slot = Slot::logical(server, table);
+        let source = connect(&StreamFixture::new(server, table, table, table));
+        assert_eq!(source.table().key, [key], "{table}");
+    }
 }

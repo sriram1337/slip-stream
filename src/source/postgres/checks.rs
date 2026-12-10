@@ -363,7 +363,7 @@ pub async fn check_table(
         client,
         TABLE,
         &format!(
-            "select i.indisprimary, i.indisreplident, i.indkey, c.relname \
+            "select i.indisprimary, i.indisreplident, i.indkey, c.relname, i.indnkeyatts \
              from pg_catalog.pg_index i \
              join pg_catalog.pg_class c on c.oid = i.indexrelid \
              where i.indrelid = {oid} and (i.indisprimary or i.indisreplident)"
@@ -374,9 +374,12 @@ pub async fn check_table(
     for row in &rows {
         let row = Row::new(row, TABLE);
         let index = row.text(3)?;
-        // `indkey` is the index's attnums, separated by spaces
+        // `indkey` is the index's attnums, separated by spaces: its key
+        // columns, the first `indnkeyatts`, then any INCLUDE columns, which
+        // Postgres leaves out of a row's identity
+        let key_columns: usize = row.parse(4)?;
         let mut key = Vec::new();
-        for attnum in row.text(2)?.split_whitespace() {
+        for attnum in row.text(2)?.split_whitespace().take(key_columns) {
             let name = attnum
                 .parse()
                 .ok()
