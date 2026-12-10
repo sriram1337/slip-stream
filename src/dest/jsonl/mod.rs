@@ -290,9 +290,12 @@ impl Destination for JsonlFile {
         if recovery.cut < len {
             file.set_len(recovery.cut)
                 .map_err(io_error(path, "write"))?;
-            // Made durable before anything is appended past the cut.
-            file.sync_data().map_err(io_error(path, "flush"))?;
         }
+        // Always, even with nothing cut: recovery read the file through the page
+        // cache, and the position returned may be confirmed to the source at
+        // once, so the markers up to it must be on disk first. Syncing after
+        // the cut also makes the cut durable before anything is appended.
+        file.sync_data().map_err(io_error(path, "flush"))?;
         file.seek(SeekFrom::End(0))
             .map_err(io_error(path, "write"))?;
         self.last = recovery.position;
