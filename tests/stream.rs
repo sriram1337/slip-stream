@@ -722,19 +722,14 @@ fn a_large_column_added_without_full_is_r2() {
 /// Postgres 14 to 17 read a slot's changes with the catalog as it was when
 /// each change was made, so a publication made after the slot "does not
 /// exist" for the changes before it; 18 skips it with a warning instead.
-/// The startup checks look the publication up on the same session, which
-/// caches it, so the slot must also outlive an earlier publication of the
-/// same name: decoding that one's drop clears the cached entry.
+/// On 14 to 17 this also shows that the startup checks leave the
+/// publication out of the session's catalog cache: a cached entry would
+/// skip the first row silently.
 #[test]
 fn a_slot_made_before_its_publication() {
     let server = PgServer::shared();
-    sql(
-        server,
-        "create table e2e_early (id bigint primary key);
-         create publication e2e_early for table e2e_early;",
-    );
+    sql(server, "create table e2e_early (id bigint primary key)");
     let _slot = Slot::logical(server, "e2e_early");
-    sql(server, "drop publication e2e_early");
     sql(server, "insert into e2e_early values (1)");
     sql(server, "create publication e2e_early for table e2e_early");
     let f = StreamFixture::new(server, "e2e_early", "e2e_early", "e2e_early");

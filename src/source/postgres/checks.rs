@@ -510,15 +510,14 @@ pub async fn check_publication(
     let rows = select(
         client,
         PUBLICATION,
-        &format!(
-            "select 1 from pg_catalog.pg_publication_tables \
-             where pubname = {name} and schemaname = {} and tablename = {}",
-            sql_literal(&table.table.schema),
-            sql_literal(&table.table.name)
-        ),
+        &published_sql(&name, table.oid, version_num),
     )
     .await?;
-    if rows.is_empty() {
+    let published = match rows.first() {
+        Some(row) => Row::new(row, PUBLICATION).flag(0)?,
+        None => false,
+    };
+    if !published {
         return Err(CheckError::NotPublished {
             publication: publication.to_string(),
             table: table.table.clone(),
@@ -557,6 +556,43 @@ pub async fn check_publication(
         }
     }
     Ok(())
+}
+
+/// S12's query: one row whose one column says whether publication `name`
+/// (an SQL literal) includes table `oid`, which is an ordinary table and not
+/// a partition. It reads the catalogs as psql's `\d` does, and never
+/// `pg_publication_tables`: that view looks the publication up by name
+/// through this session's catalog cache, and pgoutput then finds it there
+/// while decoding changes made before the publication existed, so on
+/// Postgres 14 to 17 it skips them instead of failing as it should.
+fn published_sql(name: &str, oid: u32, version_num: u32) -> String {
+    let listed = "select 1 from pg_catalog.pg_publication_rel r \
+                  where r.prpubid = p.oid and r.prrelid = c.oid";
+    // A publication of all tables or of a schema includes only the tables
+    // Postgres can publish: not unlogged, temporary, or system tables.
+    let publishable = "pg_catalog.pg_relation_is_publishable(c.oid)";
+    // From 19 a publication of all tables can leave tables out with EXCEPT,
+    // which pg_publication_rel records with prexcept
+    let (all, explicit) = if version_num >= 190000 {
+        (format!(" and not exists ({listed})"), " and not r.prexcept")
+    } else {
+        (String::new(), "")
+    };
+    // schema publications exist from 15
+    let schema = if version_num >= 150000 {
+        format!(
+            " or ({publishable} and exists (select 1 from pg_catalog.pg_publication_namespace s \
+             where s.pnpubid = p.oid and s.pnnspid = c.relnamespace))"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "select (p.puballtables and {publishable}{all}) \
+         or exists ({listed}{explicit}){schema} \
+         from pg_catalog.pg_publication p, pg_catalog.pg_class c \
+         where p.pubname = {name} and c.oid = {oid}"
+    )
 }
 
 /// S14 to S17: the slot exists, is a pgoutput slot in `database`, is not in
@@ -744,6 +780,32 @@ mod tests {
         // both: each is doubled
         assert_eq!(sql_literal(r"o'b\c"), r"E'o''b\\c'");
         assert_eq!(sql_literal(r"\'"), r"E'\\'''");
+    }
+
+    #[test]
+    fn s12_reads_the_catalogs_for_each_version() {
+        assert_eq!(
+            published_sql("'p'", 42, 140000),
+            "select (p.puballtables and pg_catalog.pg_relation_is_publishable(c.oid)) \
+             or exists (select 1 from pg_catalog.pg_publication_rel r \
+             where r.prpubid = p.oid and r.prrelid = c.oid) \
+             from pg_catalog.pg_publication p, pg_catalog.pg_class c \
+             where p.pubname = 'p' and c.oid = 42"
+        );
+        for version_num in [140000, 150000, 180000, 190000] {
+            let sql = published_sql("'p'", 42, version_num);
+            // the view would cache the publication in the session
+            assert!(!sql.contains("publication_tables"), "{sql}");
+            assert_eq!(
+                sql.contains("pg_publication_namespace"),
+                version_num >= 150000,
+                "{sql}"
+            );
+            assert_eq!(sql.contains("prexcept"), version_num >= 190000, "{sql}");
+        }
+        assert!(published_sql("'p'", 42, 190000).contains(
+            "(p.puballtables and pg_catalog.pg_relation_is_publishable(c.oid) and not exists ("
+        ));
     }
 
     #[test]

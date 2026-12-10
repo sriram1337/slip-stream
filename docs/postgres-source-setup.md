@@ -141,10 +141,11 @@ to 63 bytes.
 A slot holds history from the moment it is created, and only from then. That
 is why it comes last:
 
-- Changes made before the publication existed are not streamed correctly. On
-  some versions they are silently skipped and later changes stream. On
-  Postgres 14 to 17 slip-stream may instead stop with a "replication slot ...
-  was created before publication ..." error.
+- A slot made before the publication cannot stream the changes made in
+  between. On Postgres 14 to 17, slip-stream stops with an error at the first
+  of them, saying the publication does not exist for that change, and cannot
+  get past it. Postgres 18 and later skip those changes, with a warning in the
+  server log, and stream the ones after.
 - Changes made before `REPLICA IDENTITY FULL` was set are not streamed
   correctly either: the slot holds updates without their old rows.
 

@@ -359,6 +359,42 @@ fn publication_without_the_table_is_s12() {
     );
 }
 
+/// A publication of all tables includes the tables Postgres can publish,
+/// which leaves out unlogged ones. It gets a database of its own: in `slip`
+/// it would publish every other test's tables too.
+#[test]
+fn a_publication_of_all_tables_includes_only_logged_tables() {
+    let server = PgServer::shared();
+    setup(server, "create database s12_all");
+    server
+        .admin_db("s12_all")
+        .batch_execute(
+            "create table logged (id bigint primary key, note text);
+             alter table logged replica identity full;
+             create unlogged table unlogged (id bigint primary key, note text);
+             alter table unlogged replica identity full;
+             create publication s12_all for all tables;",
+        )
+        .unwrap();
+
+    // past S12, to S14: there is no slot
+    let mut f = StreamFixture::new(server, "logged", "s12_all", "s12_all");
+    f.replace(r#"database = "slip""#, r#"database = "s12_all""#);
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert!(
+        stderr.contains("replication slot s12_all does not exist"),
+        "{stderr}"
+    );
+
+    let mut f = StreamFixture::new(server, "unlogged", "s12_all", "s12_all");
+    f.replace(r#"database = "slip""#, r#"database = "s12_all""#);
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert!(
+        stderr.contains("publication s12_all does not include public.unlogged\n"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn filtered_publication_is_s13() {
     let server = PgServer::shared();
