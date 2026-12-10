@@ -125,7 +125,12 @@ fn split_sqlstate(text: &str) -> Option<(&str, &str)> {
     (code.len() == 5 && code.bytes().all(|b| b.is_ascii_alphanumeric())).then_some((message, code))
 }
 
-/// What a failure to connect, log in, or open the session means.
+/// What a failure to connect, log in, or open the session means. A login
+/// error (28P01 or 28000) or an authentication failure is `LoginRejected`.
+/// A 42501 is `NoReplicationRole` only when it is the walsender permission
+/// error ("... to start walsender" before Postgres 16, "... to start WAL
+/// sender" from 16); a 42501 for anything else, such as a missing CONNECT
+/// privilege on the database, is `CannotConnect`, like every other error.
 pub fn classify_connect(error: PgWireError, at: &Endpoint) -> CheckError {
     let at = at.clone();
     match &error {
@@ -134,10 +139,14 @@ pub fn classify_connect(error: PgWireError, at: &Endpoint) -> CheckError {
                 at,
                 reason: message.to_string(),
             },
-            Some((_, "42501")) => CheckError::NoReplicationRole {
-                user: at.user.clone(),
-                at,
-            },
+            Some((message, "42501"))
+                if message.contains("walsender") || message.contains("WAL sender") =>
+            {
+                CheckError::NoReplicationRole {
+                    user: at.user.clone(),
+                    at,
+                }
+            }
             _ => CheckError::CannotConnect {
                 at,
                 reason: error.to_string(),
@@ -330,15 +339,31 @@ mod tests {
             "u@h:5432/d rejected the login: unsupported auth method code: 5"
         );
 
-        let role = classify_connect(
-            PgWireError::Server(
-                "must be superuser or replication role to start walsender (SQLSTATE 42501)".into(),
-            ),
+        // Postgres 14 and 15 word it one way, 16 and later another
+        for text in [
+            "must be superuser or replication role to start walsender (SQLSTATE 42501)",
+            "permission denied to start WAL sender (SQLSTATE 42501)",
+        ] {
+            let role = classify_connect(PgWireError::Server(text.into()), &at());
+            assert!(
+                matches!(role, CheckError::NoReplicationRole { .. }),
+                "{text}"
+            );
+            assert_eq!(
+                role.to_string(),
+                "role u cannot open a replication connection to u@h:5432/d\n  ALTER ROLE u WITH REPLICATION;\n  Managed Postgres services grant this their own way: see docs/postgres-source-setup.md"
+            );
+        }
+
+        // the same code for a missing CONNECT privilege needs another fix
+        let no_connect = classify_connect(
+            PgWireError::Server("permission denied for database \"slip\" (SQLSTATE 42501)".into()),
             &at(),
         );
+        assert!(matches!(no_connect, CheckError::CannotConnect { .. }));
         assert_eq!(
-            role.to_string(),
-            "role u cannot open a replication connection to u@h:5432/d\n  ALTER ROLE u WITH REPLICATION;\n  Managed Postgres services grant this their own way: see docs/postgres-source-setup.md"
+            no_connect.to_string(),
+            "cannot connect to u@h:5432/d: server error: permission denied for database \"slip\" (SQLSTATE 42501)"
         );
 
         let io = classify_connect(
