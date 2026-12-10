@@ -46,8 +46,178 @@ impl std::fmt::Display for TableName {
     }
 }
 
-/// An identifier as SQL: unchanged when it is a plain lowercase name, else
-/// double-quoted with inner quotes doubled.
+/// Postgres keywords that are not unreserved (reserved, column-name, and
+/// type-or-function-name keywords), sorted; from `kwlist.h` of Postgres 17.5.
+const QUOTED_KEYWORDS: &[&str] = &[
+    "all",
+    "analyse",
+    "analyze",
+    "and",
+    "any",
+    "array",
+    "as",
+    "asc",
+    "asymmetric",
+    "authorization",
+    "between",
+    "bigint",
+    "binary",
+    "bit",
+    "boolean",
+    "both",
+    "case",
+    "cast",
+    "char",
+    "character",
+    "check",
+    "coalesce",
+    "collate",
+    "collation",
+    "column",
+    "concurrently",
+    "constraint",
+    "create",
+    "cross",
+    "current_catalog",
+    "current_date",
+    "current_role",
+    "current_schema",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "dec",
+    "decimal",
+    "default",
+    "deferrable",
+    "desc",
+    "distinct",
+    "do",
+    "else",
+    "end",
+    "except",
+    "exists",
+    "extract",
+    "false",
+    "fetch",
+    "float",
+    "for",
+    "foreign",
+    "freeze",
+    "from",
+    "full",
+    "grant",
+    "greatest",
+    "group",
+    "grouping",
+    "having",
+    "ilike",
+    "in",
+    "initially",
+    "inner",
+    "inout",
+    "int",
+    "integer",
+    "intersect",
+    "interval",
+    "into",
+    "is",
+    "isnull",
+    "join",
+    "json",
+    "json_array",
+    "json_arrayagg",
+    "json_exists",
+    "json_object",
+    "json_objectagg",
+    "json_query",
+    "json_scalar",
+    "json_serialize",
+    "json_table",
+    "json_value",
+    "lateral",
+    "leading",
+    "least",
+    "left",
+    "like",
+    "limit",
+    "localtime",
+    "localtimestamp",
+    "merge_action",
+    "national",
+    "natural",
+    "nchar",
+    "none",
+    "normalize",
+    "not",
+    "notnull",
+    "null",
+    "nullif",
+    "numeric",
+    "offset",
+    "on",
+    "only",
+    "or",
+    "order",
+    "out",
+    "outer",
+    "overlaps",
+    "overlay",
+    "placing",
+    "position",
+    "precision",
+    "primary",
+    "real",
+    "references",
+    "returning",
+    "right",
+    "row",
+    "select",
+    "session_user",
+    "setof",
+    "similar",
+    "smallint",
+    "some",
+    "substring",
+    "symmetric",
+    "system_user",
+    "table",
+    "tablesample",
+    "then",
+    "time",
+    "timestamp",
+    "to",
+    "trailing",
+    "treat",
+    "trim",
+    "true",
+    "union",
+    "unique",
+    "user",
+    "using",
+    "values",
+    "varchar",
+    "variadic",
+    "verbose",
+    "when",
+    "where",
+    "window",
+    "with",
+    "xmlattributes",
+    "xmlconcat",
+    "xmlelement",
+    "xmlexists",
+    "xmlforest",
+    "xmlnamespaces",
+    "xmlparse",
+    "xmlpi",
+    "xmlroot",
+    "xmlserialize",
+    "xmltable",
+];
+
+/// An identifier as SQL, like Postgres's `quote_ident`: unchanged when it
+/// matches `[a-z_][a-z0-9_]*` and is not a keyword other than an unreserved
+/// one, else double-quoted with inner quotes doubled.
 pub fn quote_ident(part: &str) -> String {
     let bytes = part.as_bytes();
     let plain = bytes
@@ -55,7 +225,8 @@ pub fn quote_ident(part: &str) -> String {
         .is_some_and(|&b| b.is_ascii_lowercase() || b == b'_')
         && bytes
             .iter()
-            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && QUOTED_KEYWORDS.binary_search(&part).is_err();
     if plain {
         part.to_string()
     } else {
@@ -99,6 +270,25 @@ mod tests {
             TableName::parse("Sales.Order \"Lines\"").unwrap().sql(),
             "\"Sales\".\"Order \"\"Lines\"\"\""
         );
+    }
+
+    #[test]
+    fn keywords_are_quoted_unless_unreserved() {
+        for kw in ["user", "order", "table", "select"] {
+            assert_eq!(quote_ident(kw), format!("\"{kw}\""));
+        }
+        for ok in ["name", "value", "data"] {
+            assert_eq!(quote_ident(ok), ok);
+        }
+        assert_eq!(
+            TableName::parse("public.user").unwrap().sql(),
+            "public.\"user\""
+        );
+    }
+
+    #[test]
+    fn the_keyword_list_is_sorted() {
+        assert!(QUOTED_KEYWORDS.windows(2).all(|w| w[0] < w[1]));
     }
 
     #[test]
