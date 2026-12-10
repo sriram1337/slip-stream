@@ -37,6 +37,16 @@ update messages, and the engine has no local copy to fill them in yet. Tables
 with large column values need `REPLICA IDENTITY FULL` until table mirrors
 exist.
 
+Carried into slice 1.2: when the Postgres client library arrives, connection
+strings are handed to its parser instead of slip-stream's own URL parsing from
+slice 1.1. slip-stream keeps only its secret rules: a `url` written in the
+config file must not carry a password, and no connection value is ever printed.
+The summary's `user@host:port/database` comes from the library's parsed result,
+so it shows what the client will actually use. Load errors keep their line
+numbers but use slip-stream's own message, not the library's error text, unless
+that text is known never to repeat the value. The rule that a URL must name a
+user, host, and database goes away, and the library's defaults apply.
+
 ## 2. Joins with on-disk state
 
 | # | Slice | Delivers | Done when |
