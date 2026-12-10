@@ -6,8 +6,8 @@ use crate::config::{DestinationKind, Pipeline, PostgresConn, SecretFrom, SourceK
 const LABEL_WIDTH: usize = 13;
 const GAP: usize = 2;
 
-/// One endpoint's columns: name, kind, detail, and note.
-type Row = [String; 4];
+/// One endpoint's columns: name, kind, detail, note, and TLS.
+type Row = [String; 5];
 
 pub fn render(pipeline: &Pipeline) -> String {
     let source = match &pipeline.source.kind {
@@ -20,9 +20,10 @@ pub fn render(pipeline: &Pipeline) -> String {
             "jsonl".into(),
             path.display().to_string(),
             String::new(),
+            String::new(),
         ],
     };
-    let widths: [usize; 3] = std::array::from_fn(|i| {
+    let widths: [usize; 4] = std::array::from_fn(|i| {
         source[i]
             .chars()
             .count()
@@ -33,14 +34,16 @@ pub fn render(pipeline: &Pipeline) -> String {
     let mut out = format!("loaded {}\n", pipeline.config_path.display());
     for (label, row) in [("source", &source), ("destination", &destination)] {
         let line = format!(
-            "  {label:<LABEL_WIDTH$}{:<w0$}{:<w1$}{:<w2$}{}",
+            "  {label:<LABEL_WIDTH$}{:<w0$}{:<w1$}{:<w2$}{:<w3$}{}",
             row[0],
             row[1],
             row[2],
             row[3],
+            row[4],
             w0 = widths[0],
             w1 = widths[1],
             w2 = widths[2],
+            w3 = widths[3],
         );
         out.push_str(line.trim_end());
         out.push('\n');
@@ -80,13 +83,16 @@ fn postgres_row(name: &str, conn: &PostgresConn) -> Row {
             conn.user, conn.host, conn.port, conn.database
         ),
         note,
+        format!("sslmode {}", conn.tls.mode),
     ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Destination, Model, PostgresSourceConfig, Source, TableName};
+    use crate::config::{
+        Destination, Model, PostgresSourceConfig, Source, SslMode, TableName, Tls,
+    };
 
     fn sample(destination: Destination, source_secret: SecretFrom) -> Pipeline {
         let model = |name: &str| Model {
@@ -107,7 +113,8 @@ mod tests {
                         port: 5432,
                         database: "app".into(),
                         password: None,
-                        params: vec![],
+                        tls: Tls::default(),
+                        application_name: None,
                         secret_from: source_secret,
                     },
                     table: TableName {
@@ -133,7 +140,11 @@ mod tests {
                 port: 5432,
                 database: "search".into(),
                 password: None,
-                params: vec![],
+                tls: Tls {
+                    mode: SslMode::Require,
+                    root_cert: None,
+                },
+                application_name: None,
                 secret_from: SecretFrom::UrlEnv("SEARCH_DATABASE_URL".into()),
             }),
         };
@@ -144,8 +155,8 @@ mod tests {
             )),
             concat!(
                 "loaded /srv/slip/pipeline.toml\n",
-                "  source       app     postgres  replicator@db.internal:5432/app    password from $APP_PG_PASSWORD\n",
-                "  destination  search  postgres  search@pg.example.com:5432/search  from $SEARCH_DATABASE_URL\n",
+                "  source       app     postgres  replicator@db.internal:5432/app    password from $APP_PG_PASSWORD  sslmode prefer\n",
+                "  destination  search  postgres  search@pg.example.com:5432/search  from $SEARCH_DATABASE_URL       sslmode require\n",
                 "  table        public.orders  publication slip_stream  slot slip_stream_app\n",
                 "  state dir    /srv/slip/state\n",
                 "  models       3 in /srv/slip/models: customers, order_lines, orders\n",
@@ -164,7 +175,7 @@ mod tests {
         let text = render(&sample(out, SecretFrom::Nothing));
         assert!(
             text.contains(
-                "\n  source       app  postgres  replicator@db.internal:5432/app  no password\n"
+                "\n  source       app  postgres  replicator@db.internal:5432/app  no password  sslmode prefer\n"
             ),
             "{text}"
         );

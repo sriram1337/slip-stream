@@ -17,7 +17,7 @@ use problem::suggest;
 
 pub use models::Model;
 pub use names::TableName;
-pub use postgres::{PostgresConn, SecretFrom};
+pub use postgres::{PostgresConn, RootCert, SecretFrom, SslMode, Tls};
 pub use problem::{LoadError, Problem};
 pub use secret::{Env, ProcessEnv, Secret};
 
@@ -107,7 +107,7 @@ pub fn load(path: &Path, env: &dyn Env) -> Result<Pipeline, LoadError> {
         let models = models::discover_models(&mut ctx, &dir, &field.span);
         (dir, models)
     });
-    let source = load_source(&mut ctx, &top, env);
+    let source = load_source(&mut ctx, &top, base, env);
     let destination = load_destination(&mut ctx, &top, base, env);
 
     let problems = ctx.into_problems();
@@ -162,10 +162,15 @@ fn check_state_dir(ctx: &mut Ctx<'_>, field: &Field<&str>, base: &Path) -> Optio
     Some(dir)
 }
 
-fn load_source(ctx: &mut Ctx<'_>, top: &Section<'_, '_>, env: &dyn Env) -> Option<Source> {
+fn load_source(
+    ctx: &mut Ctx<'_>,
+    top: &Section<'_, '_>,
+    base: &Path,
+    env: &dyn Env,
+) -> Option<Source> {
     let (name, section) = single_entry(ctx, top, "source")?;
     let kind = match entry_kind(ctx, &section, SOURCE_KINDS)? {
-        "postgres" => SourceKind::Postgres(load_postgres_source(ctx, &section, env)?),
+        "postgres" => SourceKind::Postgres(load_postgres_source(ctx, &section, base, env)?),
         other => unreachable!("`{other}` is not in SOURCE_KINDS"),
     };
     Some(Source { name: name?, kind })
@@ -176,9 +181,10 @@ fn load_source(ctx: &mut Ctx<'_>, top: &Section<'_, '_>, env: &dyn Env) -> Optio
 fn load_postgres_source(
     ctx: &mut Ctx<'_>,
     section: &Section<'_, '_>,
+    base: &Path,
     env: &dyn Env,
 ) -> Option<PostgresSourceConfig> {
-    let conn = parse_postgres(ctx, section, env, SOURCE_KEYS);
+    let conn = parse_postgres(ctx, section, env, base, SOURCE_KEYS);
     let label = section.label();
     let table = section.required_string(ctx, "table").and_then(|field| {
         TableName::parse(field.value).or_else(|| {
@@ -219,7 +225,7 @@ fn load_destination(
     let (name, section) = single_entry(ctx, top, "destination")?;
     let kind = match entry_kind(ctx, &section, DESTINATION_KINDS)? {
         "jsonl" => load_jsonl(ctx, &section, base)?,
-        "postgres" => DestinationKind::Postgres(parse_postgres(ctx, &section, env, &[])?),
+        "postgres" => DestinationKind::Postgres(parse_postgres(ctx, &section, env, base, &[])?),
         other => unreachable!("`{other}` is not in DESTINATION_KINDS"),
     };
     Some(Destination { name: name?, kind })

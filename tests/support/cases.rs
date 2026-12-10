@@ -215,6 +215,106 @@ pub fn cases() -> Vec<Case> {
             expect: "line 17: SEARCH_DATABASE_URL (named by `url_env` in [destination.search]) does not name a database",
         },
         Case {
+            name: "sslmode key with a URL",
+            setup: |f| {
+                f.replace(
+                    "url_env = \"SEARCH_DATABASE_URL\"\n",
+                    "url_env = \"SEARCH_DATABASE_URL\"\nsslmode = \"require\"\n",
+                )
+            },
+            expect: "line 18: `sslmode` in [destination.search] only works with `host`, `database`, and `user`: with a URL, use its `sslmode` parameter",
+        },
+        Case {
+            name: "sslrootcert key with a URL",
+            setup: |f| {
+                f.replace(
+                    "url_env = \"SEARCH_DATABASE_URL\"\n",
+                    "url_env = \"SEARCH_DATABASE_URL\"\nsslrootcert = \"system\"\n",
+                )
+            },
+            expect: "line 18: `sslrootcert` in [destination.search] only works with `host`, `database`, and `user`: with a URL, use its `sslrootcert` parameter",
+        },
+        Case {
+            name: "unsupported URL parameter",
+            setup: |f| {
+                f.set_env(
+                    "SEARCH_DATABASE_URL",
+                    "postgres://search:pw-dst-91c2@pg.example.com/search?sslpassword=hunter2",
+                )
+            },
+            expect: "line 17: SEARCH_DATABASE_URL (named by `url_env` in [destination.search]) has parameter `sslpassword`, which slip-stream does not support",
+        },
+        Case {
+            name: "invalid sslmode in a URL",
+            setup: |f| {
+                f.set_env(
+                    "SEARCH_DATABASE_URL",
+                    "postgres://search:pw-dst-91c2@pg.example.com/search?sslmode=bogus",
+                )
+            },
+            expect: "line 17: SEARCH_DATABASE_URL (named by `url_env` in [destination.search]) has an sslmode that is not one of: disable, prefer, require, verify-ca, verify-full",
+        },
+        Case {
+            name: "unreadable sslrootcert in a URL",
+            setup: |f| {
+                f.set_env(
+                    "SEARCH_DATABASE_URL",
+                    "postgres://search:pw-dst-91c2@pg.example.com/search?sslmode=require&sslrootcert=nope.pem",
+                )
+            },
+            expect: "line 17: SEARCH_DATABASE_URL (named by `url_env` in [destination.search]) names an `sslrootcert` file that cannot be read",
+        },
+        Case {
+            name: "invalid sslmode",
+            setup: |f| {
+                f.replace(
+                    "slot         = \"slip_stream_app\"\n",
+                    "slot         = \"slip_stream_app\"\nsslmode      = \"verify_full\"\n",
+                )
+            },
+            expect: "line 14: [source.app] has an sslmode that is not one of: disable, prefer, require, verify-ca, verify-full",
+        },
+        Case {
+            name: "verify-ca without sslrootcert",
+            setup: |f| {
+                f.replace(
+                    "slot         = \"slip_stream_app\"\n",
+                    "slot         = \"slip_stream_app\"\nsslmode      = \"verify-ca\"\n",
+                )
+            },
+            expect: "line 14: [source.app] sets sslmode verify-ca, which needs `sslrootcert`: a PEM file of trusted root certificates, or `system`",
+        },
+        Case {
+            name: "system sslrootcert without verify-full",
+            setup: |f| {
+                f.replace(
+                    "slot         = \"slip_stream_app\"\n",
+                    "slot         = \"slip_stream_app\"\nsslrootcert  = \"system\"\nsslmode      = \"require\"\n",
+                )
+            },
+            expect: "line 14: [source.app] sets sslrootcert system, which needs sslmode verify-full",
+        },
+        Case {
+            name: "sslrootcert with prefer",
+            setup: |f| {
+                f.replace(
+                    "slot         = \"slip_stream_app\"\n",
+                    "slot         = \"slip_stream_app\"\nsslrootcert  = \"ca.pem\"\nsslmode      = \"prefer\"\n",
+                )
+            },
+            expect: "line 14: [source.app] sets `sslrootcert` with sslmode prefer, where it has no effect: use require, verify-ca, or verify-full",
+        },
+        Case {
+            name: "unreadable sslrootcert",
+            setup: |f| {
+                f.replace(
+                    "slot         = \"slip_stream_app\"\n",
+                    "slot         = \"slip_stream_app\"\nsslrootcert  = \"missing.pem\"\nsslmode      = \"require\"\n",
+                )
+            },
+            expect: "line 14: `sslrootcert` {dir}/missing.pem in [source.app] cannot be read: No such file or directory (os error 2)",
+        },
+        Case {
             name: "state_dir is a file",
             setup: |f| f.write("state", ""),
             expect: "line 1: `state_dir` {dir}/state is not a folder",

@@ -29,7 +29,8 @@ fn the_valid_fixture_loads() {
                     port: 5432,
                     database: "app".into(),
                     password: Some(Secret::new(SOURCE_PASSWORD.into())),
-                    params: vec![],
+                    tls: Tls::default(),
+                    application_name: None,
                     secret_from: SecretFrom::PasswordEnv("APP_PG_PASSWORD".into()),
                 },
                 table: TableName {
@@ -51,7 +52,11 @@ fn the_valid_fixture_loads() {
                 port: 5432,
                 database: "search".into(),
                 password: Some(Secret::new("pw-dst-91c2".into())),
-                params: vec![("sslmode".into(), Secret::new("require".into()))],
+                tls: Tls {
+                    mode: SslMode::Require,
+                    root_cert: None,
+                },
+                application_name: None,
                 secret_from: SecretFrom::UrlEnv("SEARCH_DATABASE_URL".into()),
             })
         }

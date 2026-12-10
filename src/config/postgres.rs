@@ -1,12 +1,67 @@
 //! Postgres connection settings, in one of three forms.
 
+use std::fmt;
+use std::fs;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
 use percent_encoding::percent_decode_str;
 use url::Url;
 
 use super::doc::{Ctx, Section};
 use super::secret::{Env, Secret, read_env_secret};
 
-/// A Postgres connection. Only `password` and `params` values are secret.
+/// How hard to insist on TLS, as libpq's `sslmode` means it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SslMode {
+    Disable,
+    #[default]
+    Prefer,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+impl SslMode {
+    pub fn parse(text: &str) -> Option<SslMode> {
+        Some(match text {
+            "disable" => SslMode::Disable,
+            "prefer" => SslMode::Prefer,
+            "require" => SslMode::Require,
+            "verify-ca" => SslMode::VerifyCa,
+            "verify-full" => SslMode::VerifyFull,
+            _ => return None,
+        })
+    }
+}
+
+impl fmt::Display for SslMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            SslMode::Disable => "disable",
+            SslMode::Prefer => "prefer",
+            SslMode::Require => "require",
+            SslMode::VerifyCa => "verify-ca",
+            SslMode::VerifyFull => "verify-full",
+        })
+    }
+}
+
+/// Where trusted root certificates come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootCert {
+    File(PathBuf),
+    System,
+}
+
+/// A connection's TLS settings.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Tls {
+    pub mode: SslMode,
+    pub root_cert: Option<RootCert>,
+}
+
+/// A Postgres connection. Only `password` is secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostgresConn {
     pub user: String,
@@ -14,7 +69,8 @@ pub struct PostgresConn {
     pub port: u16,
     pub database: String,
     pub password: Option<Secret>,
-    pub params: Vec<(String, Secret)>,
+    pub tls: Tls,
+    pub application_name: Option<String>,
     pub secret_from: SecretFrom,
 }
 
@@ -36,10 +92,13 @@ pub const POSTGRES_KEYS: &[&str] = &[
     "database",
     "user",
     "password",
+    "sslmode",
+    "sslrootcert",
 ];
 
 const DEFAULT_PORT: u16 = 5432;
 const FIELD_KEYS: &[&str] = &["host", "port", "database", "user"];
+const TLS_KEYS: &[&str] = &["sslmode", "sslrootcert"];
 const PASSWORD_ADVICE: &str =
     "put the password in an environment variable and name it with `password_env`";
 
@@ -53,6 +112,7 @@ pub fn parse_postgres(
     ctx: &mut Ctx<'_>,
     section: &Section<'_, '_>,
     env: &dyn Env,
+    base: &Path,
     extra_keys: &[&str],
 ) -> Option<PostgresConn> {
     section.finish(ctx, &[POSTGRES_KEYS, extra_keys].concat());
@@ -83,19 +143,32 @@ pub fn parse_postgres(
         return None;
     }
 
-    if url_env {
-        from_url_env(ctx, section, env)
-    } else if url {
-        from_url(ctx, section, env)
-    } else {
-        from_fields(ctx, section, env)
+    if url_env || url {
+        let mut misplaced = false;
+        for key in TLS_KEYS {
+            if let Some(span) = section.key_span(key) {
+                ctx.report(
+                    &span,
+                    format!("`{key}` in {label} only works with `host`, `database`, and `user`: with a URL, use its `{key}` parameter"),
+                );
+                misplaced = true;
+            }
+        }
+        let conn = if url_env {
+            from_url_env(ctx, section, env, base)
+        } else {
+            from_url(ctx, section, env, base)
+        };
+        return conn.filter(|_| !misplaced);
     }
+    from_fields(ctx, section, env, base)
 }
 
 fn from_fields(
     ctx: &mut Ctx<'_>,
     section: &Section<'_, '_>,
     env: &dyn Env,
+    base: &Path,
 ) -> Option<PostgresConn> {
     let host = section.required_string(ctx, "host");
     let database = section.required_string(ctx, "database");
@@ -105,19 +178,56 @@ fn from_fields(
     } else {
         Some(DEFAULT_PORT)
     };
-    let (password, secret_from) = password_env(ctx, section, env)?;
+    let tls = fields_tls(ctx, section, base);
+    let secret = password_env(ctx, section, env);
+    let (password, secret_from) = secret?;
     Some(PostgresConn {
         user: user?.value.to_string(),
         host: host?.value.to_string(),
         port: port?,
         database: database?.value.to_string(),
         password,
-        params: Vec::new(),
+        tls: tls?,
+        application_name: None,
         secret_from,
     })
 }
 
-fn from_url(ctx: &mut Ctx<'_>, section: &Section<'_, '_>, env: &dyn Env) -> Option<PostgresConn> {
+/// The `sslmode` and `sslrootcert` keys. `None` when either has a problem.
+fn fields_tls(ctx: &mut Ctx<'_>, section: &Section<'_, '_>, base: &Path) -> Option<Tls> {
+    let mode = section.string(ctx, "sslmode");
+    let root = section.string(ctx, "sslrootcert");
+    if (section.has("sslmode") && mode.is_none()) || (section.has("sslrootcert") && root.is_none())
+    {
+        return None;
+    }
+    let label = section.label();
+    let tls = tls_settings(
+        label,
+        mode.as_ref().map(|f| f.value),
+        root.as_ref().map(|f| f.value),
+        base,
+        Some(label),
+    );
+    tls.map_err(|fault| {
+        let (first, second) = if fault.on_root {
+            (&root, &mode)
+        } else {
+            (&mode, &root)
+        };
+        if let Some(field) = first.as_ref().or(second.as_ref()) {
+            ctx.report(&field.span, fault.message);
+        }
+    })
+    .ok()
+}
+
+fn from_url(
+    ctx: &mut Ctx<'_>,
+    section: &Section<'_, '_>,
+    env: &dyn Env,
+    base: &Path,
+) -> Option<PostgresConn> {
     let label = section.label();
     let secret = password_env(ctx, section, env);
     let field = section.string(ctx, "url")?;
@@ -128,38 +238,166 @@ fn from_url(ctx: &mut Ctx<'_>, section: &Section<'_, '_>, env: &dyn Env) -> Opti
         );
         return None;
     }
-    let parts = match parse_url(field.value) {
-        Ok(parts) => parts,
-        Err(fault) => {
-            ctx.report(&field.span, format!("the `url` in {label} {fault}"));
-            return None;
-        }
-    };
+    let w = format!("the `url` in {label}");
+    let parts = parse_url(field.value)
+        .map_err(|fault| ctx.report(&field.span, format!("{w} {fault}")))
+        .ok()?;
+    let conn = url_conn(ctx, &field.span, &w, Some(label), base, parts, false)?;
     let (password, secret_from) = secret?;
-    Some(parts.into_conn(password, secret_from))
+    Some(PostgresConn {
+        password,
+        secret_from,
+        ..conn
+    })
 }
 
 fn from_url_env(
     ctx: &mut Ctx<'_>,
     section: &Section<'_, '_>,
     env: &dyn Env,
+    base: &Path,
 ) -> Option<PostgresConn> {
     let label = section.label();
     let name = section.string(ctx, "url_env")?;
     let secret = read_env_secret(ctx, label, "url_env", &name, env)?;
-    match parse_url(secret.expose()) {
-        Ok(parts) => {
-            let password = parts.password.clone();
-            Some(parts.into_conn(password, SecretFrom::UrlEnv(name.value.to_string())))
-        }
-        Err(fault) => {
-            ctx.report(
-                &name.span,
-                format!("{} (named by `url_env` in {label}) {fault}", name.value),
-            );
-            None
+    let w = format!("{} (named by `url_env` in {label})", name.value);
+    let parts = parse_url(secret.expose())
+        .map_err(|fault| ctx.report(&name.span, format!("{w} {fault}")))
+        .ok()?;
+    let conn = url_conn(ctx, &name.span, &w, None, base, parts, true)?;
+    Some(PostgresConn {
+        secret_from: SecretFrom::UrlEnv(name.value.to_string()),
+        ..conn
+    })
+}
+
+/// A connection from a URL's parts, once its parameters are checked. The
+/// password comes from the URL; the caller sets `secret_from`. `quote_in` is
+/// the label to name an unreadable `sslrootcert` path under, if the path may
+/// be quoted.
+fn url_conn(
+    ctx: &mut Ctx<'_>,
+    span: &Range<usize>,
+    w: &str,
+    quote_in: Option<&str>,
+    base: &Path,
+    parts: UrlParts,
+    allow_password: bool,
+) -> Option<PostgresConn> {
+    let mut mode = None;
+    let mut root = None;
+    let mut application_name = None;
+    let mut password = parts.password;
+    for (key, value) in parts.params {
+        match key.as_str() {
+            "sslmode" => mode = Some(value),
+            "sslrootcert" => root = Some(value),
+            "application_name" => application_name = Some(value),
+            "password" if allow_password => password = Some(Secret::new(value)),
+            _ => {
+                ctx.report(
+                    span,
+                    format!("{w} has parameter `{key}`, which slip-stream does not support"),
+                );
+                return None;
+            }
         }
     }
+    let tls = tls_settings(w, mode.as_deref(), root.as_deref(), base, quote_in)
+        .map_err(|fault| ctx.report(span, fault.message))
+        .ok()?;
+    Some(PostgresConn {
+        user: parts.user,
+        host: parts.host,
+        port: parts.port,
+        database: parts.database,
+        password,
+        tls,
+        application_name,
+        secret_from: SecretFrom::Nothing,
+    })
+}
+
+/// A TLS rule that the settings break, and which key to point at.
+struct TlsFault {
+    on_root: bool,
+    message: String,
+}
+
+/// Checks `sslmode` and `sslrootcert` against each other and the file system.
+/// `w` names where they were written. An unreadable file's path is quoted only
+/// when `quote_in` gives the label to quote it under.
+fn tls_settings(
+    w: &str,
+    mode: Option<&str>,
+    root: Option<&str>,
+    base: &Path,
+    quote_in: Option<&str>,
+) -> Result<Tls, TlsFault> {
+    let fault = |on_root, message| Err(TlsFault { on_root, message });
+    let given = match mode {
+        None => None,
+        Some(text) => match SslMode::parse(text) {
+            Some(mode) => Some(mode),
+            None => {
+                return fault(
+                    false,
+                    format!(
+                        "{w} has an sslmode that is not one of: disable, prefer, require, verify-ca, verify-full"
+                    ),
+                );
+            }
+        },
+    };
+    let system = root == Some("system");
+    let mode = match given {
+        None if system => SslMode::VerifyFull,
+        given => given.unwrap_or_default(),
+    };
+    match (root, mode) {
+        (None, SslMode::VerifyCa | SslMode::VerifyFull) => {
+            return fault(
+                false,
+                format!(
+                    "{w} sets sslmode {mode}, which needs `sslrootcert`: a PEM file of trusted root certificates, or `system`"
+                ),
+            );
+        }
+        (Some(_), SslMode::Disable | SslMode::Prefer) if !system => {
+            return fault(
+                true,
+                format!(
+                    "{w} sets `sslrootcert` with sslmode {mode}, where it has no effect: use require, verify-ca, or verify-full"
+                ),
+            );
+        }
+        _ => {}
+    }
+    if system && mode != SslMode::VerifyFull {
+        return fault(
+            true,
+            format!("{w} sets sslrootcert system, which needs sslmode verify-full"),
+        );
+    }
+    let root_cert = match root {
+        None => None,
+        Some(_) if system => Some(RootCert::System),
+        Some(text) => {
+            let path = super::resolve(base, text);
+            if let Err(error) = fs::read(&path) {
+                let message = match quote_in {
+                    Some(label) => format!(
+                        "`sslrootcert` {} in {label} cannot be read: {error}",
+                        path.display()
+                    ),
+                    None => format!("{w} names an `sslrootcert` file that cannot be read"),
+                };
+                return fault(true, message);
+            }
+            Some(RootCert::File(path))
+        }
+    };
+    Ok(Tls { mode, root_cert })
 }
 
 /// The optional `password_env`: `None` when it is present but has a problem.
@@ -196,21 +434,7 @@ struct UrlParts {
     port: u16,
     database: String,
     password: Option<Secret>,
-    params: Vec<(String, Secret)>,
-}
-
-impl UrlParts {
-    fn into_conn(self, password: Option<Secret>, secret_from: SecretFrom) -> PostgresConn {
-        PostgresConn {
-            user: self.user,
-            host: self.host,
-            port: self.port,
-            database: self.database,
-            password,
-            params: self.params,
-            secret_from,
-        }
-    }
+    params: Vec<(String, String)>,
 }
 
 /// Query parameters decoded as libpq decodes them: `%XX` only, so `+` stays
@@ -250,10 +474,7 @@ fn parse_url(text: &str) -> Result<UrlParts, &'static str> {
     let database = decode(raw_database)?;
     // A percent-encoded host is how libpq names a Unix-socket folder.
     let host = url.host_str().map(decode).transpose()?;
-    let params = query_params(&url)?
-        .into_iter()
-        .map(|(key, value)| (key, Secret::new(value)))
-        .collect();
+    let params = query_params(&url)?;
     let host = host.ok_or(NO_HOST)?;
     if user.is_empty() {
         return Err(NO_USER);
@@ -278,6 +499,17 @@ mod tests {
     use std::collections::HashMap;
     use std::ffi::OsString;
 
+    /// The folder `sslrootcert` paths are relative to, holding `ca.pem`.
+    fn base() -> &'static Path {
+        static BASE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        BASE.get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("ca.pem"), "pem").unwrap();
+            dir
+        })
+        .path()
+    }
+
     fn conn(src: &str, env: &[(&str, &str)]) -> (Option<PostgresConn>, Vec<String>) {
         let table = parse(src).unwrap();
         let env: HashMap<String, OsString> = env
@@ -289,6 +521,7 @@ mod tests {
             &mut ctx,
             &Section::new("[source.app]", Some(0..0), &table),
             &env,
+            base(),
             &[],
         );
         (
@@ -315,7 +548,8 @@ mod tests {
                 port: 5432,
                 database: "app".into(),
                 password: Some(Secret::new("s3cret".into())),
-                params: vec![],
+                tls: Tls::default(),
+                application_name: None,
                 secret_from: SecretFrom::PasswordEnv("PW".into()),
             }
         );
@@ -337,7 +571,7 @@ mod tests {
 
     #[test]
     fn url_env_takes_the_whole_connection_from_the_environment() {
-        let url = "postgres://app%40corp:p%40ss@[::1]:6543/my%20db?sslmode=require&password=q";
+        let url = "postgres://app%40corp:p%40ss@[::1]:6543/my%20db?sslmode=require&password=q&application_name=a+b%2Bc%20d";
         let (c, p) = conn(
             "kind = \"postgres\"\nurl_env = \"DB_URL\"\n",
             &[("DB_URL", url)],
@@ -353,18 +587,200 @@ mod tests {
             ),
             ("app@corp", "[::1]", 6543, "my db")
         );
-        assert_eq!(c.password.as_ref().map(Secret::expose), Some("p@ss"));
-        let params: Vec<(&str, &str)> = c
-            .params
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.expose()))
-            .collect();
-        assert_eq!(params, [("sslmode", "require"), ("password", "q")]);
+        assert_eq!(c.password.as_ref().map(Secret::expose), Some("q"));
+        assert_eq!(
+            c.tls,
+            Tls {
+                mode: SslMode::Require,
+                root_cert: None
+            }
+        );
+        assert_eq!(c.application_name.as_deref(), Some("a+b+c d"));
         assert_eq!(c.secret_from, SecretFrom::UrlEnv("DB_URL".into()));
         let debug = format!("{c:?}");
         assert!(
             !debug.contains("p@ss") && !debug.contains("p%40ss") && !debug.contains("\"q\""),
             "{debug}"
+        );
+    }
+
+    #[test]
+    fn parameters_slip_stream_does_not_act_on_are_refused() {
+        for (param, name) in [
+            ("sslpassword=x", "sslpassword"),
+            ("flag", "flag"),
+            ("connect_timeout=5", "connect_timeout"),
+        ] {
+            let (c, p) = conn(
+                "kind = \"postgres\"\nurl_env = \"DB_URL\"\n",
+                &[("DB_URL", &format!("postgres://u@h/d?{param}"))],
+            );
+            assert!(c.is_none());
+            assert_eq!(
+                p,
+                [format!(
+                    "line 2: DB_URL (named by `url_env` in [source.app]) has parameter `{name}`, which slip-stream does not support"
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn url_problems_come_before_parameter_problems() {
+        let (_, p) = conn(
+            "kind = \"postgres\"\nurl_env = \"DB_URL\"\n",
+            &[("DB_URL", "postgres://h/d?flag")],
+        );
+        assert_eq!(
+            p,
+            ["line 2: DB_URL (named by `url_env` in [source.app]) does not name a user"]
+        );
+    }
+
+    fn fields(extra: &str) -> String {
+        format!("kind = \"postgres\"\n{extra}host = \"h\"\ndatabase = \"d\"\nuser = \"u\"\n")
+    }
+
+    fn problems(src: &str) -> Vec<String> {
+        let (c, p) = conn(src, &[]);
+        assert!(c.is_none(), "{c:?}");
+        p
+    }
+
+    #[test]
+    fn tls_in_the_fields_form() {
+        let ca = base().join("ca.pem");
+        let tls = |extra: &str| {
+            let (c, p) = conn(&fields(extra), &[]);
+            assert!(p.is_empty(), "{p:?}");
+            c.unwrap().tls
+        };
+        assert_eq!(
+            tls("sslmode = \"verify-full\"\nsslrootcert = \"ca.pem\"\n"),
+            Tls {
+                mode: SslMode::VerifyFull,
+                root_cert: Some(RootCert::File(ca.clone()))
+            }
+        );
+        assert_eq!(
+            tls("sslrootcert = \"system\"\n"),
+            Tls {
+                mode: SslMode::VerifyFull,
+                root_cert: Some(RootCert::System)
+            }
+        );
+        assert_eq!(
+            tls("sslmode = \"require\"\nsslrootcert = \"ca.pem\"\n"),
+            Tls {
+                mode: SslMode::Require,
+                root_cert: Some(RootCert::File(ca))
+            }
+        );
+        assert_eq!(tls(""), Tls::default());
+    }
+
+    #[test]
+    fn tls_follows_libpq_where_it_can_and_refuses_the_rest() {
+        let label = "[source.app]";
+        assert_eq!(
+            problems(&fields("sslmode = \"verify-ca\"\n")),
+            [format!(
+                "line 2: {label} sets sslmode verify-ca, which needs `sslrootcert`: a PEM file of trusted root certificates, or `system`"
+            )]
+        );
+        assert_eq!(
+            problems(&fields("sslrootcert = \"system\"\nsslmode = \"require\"\n")),
+            [format!(
+                "line 2: {label} sets sslrootcert system, which needs sslmode verify-full"
+            )]
+        );
+        assert_eq!(
+            problems(&fields("sslrootcert = \"ca.pem\"\nsslmode = \"prefer\"\n")),
+            [format!(
+                "line 2: {label} sets `sslrootcert` with sslmode prefer, where it has no effect: use require, verify-ca, or verify-full"
+            )]
+        );
+        assert_eq!(
+            problems(&fields("sslmode = \"verify_full\"\n")),
+            [format!(
+                "line 2: {label} has an sslmode that is not one of: disable, prefer, require, verify-ca, verify-full"
+            )]
+        );
+        assert_eq!(
+            problems(&fields(
+                "sslrootcert = \"missing.pem\"\nsslmode = \"require\"\n"
+            )),
+            [format!(
+                "line 2: `sslrootcert` {}/missing.pem in {label} cannot be read: No such file or directory (os error 2)",
+                base().display()
+            )]
+        );
+        assert_eq!(
+            problems("kind = \"postgres\"\nurl = \"postgres://u@h/d\"\nsslmode = \"require\"\n"),
+            [format!(
+                "line 3: `sslmode` in {label} only works with `host`, `database`, and `user`: with a URL, use its `sslmode` parameter"
+            )]
+        );
+        assert_eq!(
+            problems("kind = \"postgres\"\nurl = \"postgres://u@h/d\"\nsslrootcert = \"ca.pem\"\n"),
+            [format!(
+                "line 3: `sslrootcert` in {label} only works with `host`, `database`, and `user`: with a URL, use its `sslrootcert` parameter"
+            )]
+        );
+    }
+
+    #[test]
+    fn tls_in_url_forms() {
+        let ca = base().join("ca.pem");
+        let (c, p) = conn(
+            "kind = \"postgres\"\nurl = \"postgres://u@h/d?sslmode=verify-ca&sslrootcert=ca.pem&application_name=x\"\n",
+            &[],
+        );
+        assert!(p.is_empty(), "{p:?}");
+        let c = c.unwrap();
+        assert_eq!(
+            c.tls,
+            Tls {
+                mode: SslMode::VerifyCa,
+                root_cert: Some(RootCert::File(ca))
+            }
+        );
+        assert_eq!(c.application_name.as_deref(), Some("x"));
+
+        // the `url` form quotes an unreadable path; `url_env` never does
+        let (_, p) = conn(
+            "kind = \"postgres\"\nurl = \"postgres://u@h/d?sslrootcert=gone.pem&sslmode=require\"\n",
+            &[],
+        );
+        assert_eq!(
+            p,
+            [format!(
+                "line 2: `sslrootcert` {}/gone.pem in [source.app] cannot be read: No such file or directory (os error 2)",
+                base().display()
+            )]
+        );
+        let (_, p) = conn(
+            "kind = \"postgres\"\nurl_env = \"DB_URL\"\n",
+            &[(
+                "DB_URL",
+                "postgres://u@h/d?sslrootcert=gone.pem&sslmode=require",
+            )],
+        );
+        assert_eq!(
+            p,
+            [
+                "line 2: DB_URL (named by `url_env` in [source.app]) names an `sslrootcert` file that cannot be read"
+            ]
+        );
+        let (_, p) = conn(
+            "kind = \"postgres\"\nurl = \"postgres://u@h/d?sslmode=bogus\"\n",
+            &[],
+        );
+        assert_eq!(
+            p,
+            [
+                "line 2: the `url` in [source.app] has an sslmode that is not one of: disable, prefer, require, verify-ca, verify-full"
+            ]
         );
     }
 
@@ -472,26 +888,15 @@ mod tests {
 
     #[test]
     fn query_values_keep_plus_signs_as_libpq_does() {
-        let url = "postgres://u:pw@h/d?sslpassword=ab+cd&application_name=a+b%2Bc%20d&flag";
+        let url = "postgres://u@h/d?password=ab+cd&application_name=a+b%2Bc%20d";
         let (c, p) = conn(
             "kind = \"postgres\"\nurl_env = \"DB_URL\"\n",
             &[("DB_URL", url)],
         );
         assert!(p.is_empty(), "{p:?}");
         let c = c.unwrap();
-        let params: Vec<(&str, &str)> = c
-            .params
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.expose()))
-            .collect();
-        assert_eq!(
-            params,
-            [
-                ("sslpassword", "ab+cd"),
-                ("application_name", "a+b+c d"),
-                ("flag", "")
-            ]
-        );
+        assert_eq!(c.password.as_ref().map(Secret::expose), Some("ab+cd"));
+        assert_eq!(c.application_name.as_deref(), Some("a+b+c d"));
     }
 
     #[test]
