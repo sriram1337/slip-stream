@@ -1,13 +1,43 @@
 //! The startup checks on a Postgres source, and what each problem says.
 
 use std::fmt;
+use std::str::FromStr;
+
+use pgwire_replication::{QueryRow, ReplicationClient};
 
 use super::connect::Endpoint;
 use crate::config::TableName;
 use crate::config::names::quote_ident;
+use crate::config::problem::suggest;
+use crate::position::Position;
 
 /// The oldest server slip-stream reads: Postgres 14.
 const MIN_VERSION_NUM: u32 = 140000;
+
+/// What each group of catalog queries checks, for `CheckError::Query`.
+const TABLE: &str = "the table";
+const PUBLICATION: &str = "the publication";
+const SLOT: &str = "the replication slot";
+
+/// A column of the table, as the catalog has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogColumn {
+    pub name: String,
+    pub type_oid: u32,
+}
+
+/// A table that passed the checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableInfo {
+    pub table: TableName,
+    pub oid: u32,
+    /// In column order, without dropped columns.
+    pub columns: Vec<CatalogColumn>,
+    /// The key's column names, in key order.
+    pub key: Vec<String>,
+    /// Whether the table is `REPLICA IDENTITY FULL`.
+    pub full: bool,
+}
 
 /// A problem the startup checks found. Each message names what to fix and
 /// never holds a secret.
@@ -243,6 +273,430 @@ pub fn check_version(version_num: u32, at: &Endpoint, version: &str) -> Result<(
         });
     }
     Ok(())
+}
+
+/// S6 to S9: the table exists, is an ordinary table, has a key, and is
+/// `REPLICA IDENTITY FULL` if any column can hold large values. `database`
+/// and `slot` only go into messages.
+pub async fn check_table(
+    client: &mut ReplicationClient,
+    table: &TableName,
+    database: &str,
+    slot: &str,
+) -> Result<TableInfo, CheckError> {
+    let schema = sql_literal(&table.schema);
+    let rows = select(
+        client,
+        TABLE,
+        &format!(
+            "select c.oid, c.relkind, c.relispartition, c.relreplident \
+             from pg_catalog.pg_class c \
+             join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
+             where n.nspname = {schema} and c.relname = {}",
+            sql_literal(&table.name)
+        ),
+    )
+    .await?;
+    let Some(row) = rows.first() else {
+        return Err(CheckError::NoTable {
+            table: table.clone(),
+            database: database.to_string(),
+            near: near_table(client, table).await?,
+        });
+    };
+    let row = Row::new(row, TABLE);
+    let oid: u32 = row.parse(0)?;
+    let identity = row.text(3)?;
+
+    let kind = match (row.text(1)?, row.flag(2)?) {
+        ("r", false) => None,
+        ("r", true) => Some("partition"),
+        ("p", _) => Some("partitioned table"),
+        ("v", _) => Some("view"),
+        ("m", _) => Some("materialized view"),
+        ("f", _) => Some("foreign table"),
+        _ => Some("relation of another kind"),
+    };
+    if let Some(kind) = kind {
+        return Err(CheckError::NotATable {
+            table: table.clone(),
+            kind,
+        });
+    }
+
+    // (attnum, column, whether it can hold large values)
+    let rows = select(
+        client,
+        TABLE,
+        &format!(
+            "select attnum, attname, atttypid, attlen = -1 and attstorage <> 'p' \
+             from pg_catalog.pg_attribute \
+             where attrelid = {oid} and attnum > 0 and not attisdropped \
+             order by attnum"
+        ),
+    )
+    .await?;
+    let mut columns = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let row = Row::new(row, TABLE);
+        let column = CatalogColumn {
+            name: row.text(1)?.to_string(),
+            type_oid: row.parse(2)?,
+        };
+        columns.push((row.parse::<i16>(0)?, column, row.flag(3)?));
+    }
+    let name_of = |attnum: i16| {
+        columns
+            .iter()
+            .find(|(n, _, _)| *n == attnum)
+            .map(|(_, column, _)| column.name.clone())
+    };
+
+    let rows = select(
+        client,
+        TABLE,
+        &format!(
+            "select i.indisprimary, i.indisreplident, i.indkey, c.relname \
+             from pg_catalog.pg_index i \
+             join pg_catalog.pg_class c on c.oid = i.indexrelid \
+             where i.indrelid = {oid} and (i.indisprimary or i.indisreplident)"
+        ),
+    )
+    .await?;
+    let (mut primary, mut replident) = (None, None);
+    for row in &rows {
+        let row = Row::new(row, TABLE);
+        let index = row.text(3)?;
+        // `indkey` is the index's attnums, separated by spaces
+        let mut key = Vec::new();
+        for attnum in row.text(2)?.split_whitespace() {
+            let name = attnum
+                .parse()
+                .ok()
+                .and_then(name_of)
+                .ok_or_else(|| CheckError::Query {
+                    purpose: TABLE,
+                    reason: format!(
+                        "index {index} names column number {attnum}, which {table} does not have"
+                    ),
+                })?;
+            key.push(name);
+        }
+        if row.flag(0)? {
+            primary = Some(key.clone());
+        }
+        if row.flag(1)? {
+            replident = Some((index.to_string(), key));
+        }
+    }
+
+    let key = match identity {
+        "n" => {
+            return Err(CheckError::IdentityNothing {
+                table: table.clone(),
+            });
+        }
+        "i" => replident.as_ref().map(|(_, key)| key.clone()),
+        _ => primary.clone(),
+    };
+    let key = key.ok_or_else(|| CheckError::NoKey {
+        table: table.clone(),
+    })?;
+
+    let full = identity == "f";
+    let large: Vec<String> = columns
+        .iter()
+        .filter(|(_, _, large)| *large)
+        .map(|(_, column, _)| column.name.clone())
+        .collect();
+    if !large.is_empty() && !full {
+        return Err(CheckError::LargeValues {
+            table: table.clone(),
+            columns: large,
+            index: match primary {
+                None => replident.map(|(index, _)| index),
+                Some(_) => None,
+            },
+            slot: slot.to_string(),
+        });
+    }
+
+    Ok(TableInfo {
+        table: table.clone(),
+        oid,
+        columns: columns.into_iter().map(|(_, column, _)| column).collect(),
+        key,
+        full,
+    })
+}
+
+/// The closest name in the table's schema to the table's, when one is close.
+async fn near_table(
+    client: &mut ReplicationClient,
+    table: &TableName,
+) -> Result<Option<String>, CheckError> {
+    let rows = select(
+        client,
+        TABLE,
+        &format!(
+            "select c.relname from pg_catalog.pg_class c \
+             join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
+             where n.nspname = {} and c.relkind in ('r', 'p', 'v', 'm', 'f') \
+             order by c.relname",
+            sql_literal(&table.schema)
+        ),
+    )
+    .await?;
+    let names = rows
+        .iter()
+        .map(|row| Row::new(row, TABLE).text(0))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(suggest(&table.name, &names).map(|near| format!("{}.{near}", table.schema)))
+}
+
+/// S10 to S13: the publication exists, publishes every kind of change, and
+/// includes the whole table. Row and column filters exist from Postgres 15.
+pub async fn check_publication(
+    client: &mut ReplicationClient,
+    publication: &str,
+    table: &TableInfo,
+    slot: &str,
+    version_num: u32,
+) -> Result<(), CheckError> {
+    let name = sql_literal(publication);
+    let rows = select(
+        client,
+        PUBLICATION,
+        &format!(
+            "select pubinsert, pubupdate, pubdelete, pubtruncate \
+             from pg_catalog.pg_publication where pubname = {name}"
+        ),
+    )
+    .await?;
+    let Some(row) = rows.first() else {
+        return Err(CheckError::NoPublication {
+            publication: publication.to_string(),
+            table: table.table.clone(),
+            slot: slot.to_string(),
+        });
+    };
+    let row = Row::new(row, PUBLICATION);
+    let mut missing = Vec::new();
+    for (i, op) in ["insert", "update", "delete", "truncate"]
+        .into_iter()
+        .enumerate()
+    {
+        if !row.flag(i)? {
+            missing.push(op);
+        }
+    }
+    if !missing.is_empty() {
+        return Err(CheckError::PublishOps {
+            publication: publication.to_string(),
+            missing,
+        });
+    }
+
+    let rows = select(
+        client,
+        PUBLICATION,
+        &format!(
+            "select 1 from pg_catalog.pg_publication_tables \
+             where pubname = {name} and schemaname = {} and tablename = {}",
+            sql_literal(&table.table.schema),
+            sql_literal(&table.table.name)
+        ),
+    )
+    .await?;
+    if rows.is_empty() {
+        return Err(CheckError::NotPublished {
+            publication: publication.to_string(),
+            table: table.table.clone(),
+        });
+    }
+
+    if version_num >= 150000 {
+        let rows = select(
+            client,
+            PUBLICATION,
+            &format!(
+                "select r.prqual is not null, r.prattrs is not null \
+                 from pg_catalog.pg_publication_rel r \
+                 join pg_catalog.pg_publication p on p.oid = r.prpubid \
+                 where p.pubname = {name} and r.prrelid = {}",
+                table.oid
+            ),
+        )
+        .await?;
+        // a publication of all tables or of a schema has no row here
+        if let Some(row) = rows.first() {
+            let row = Row::new(row, PUBLICATION);
+            let what = match (row.flag(0)?, row.flag(1)?) {
+                (true, true) => Some("rows and columns"),
+                (true, false) => Some("rows"),
+                (false, true) => Some("columns"),
+                (false, false) => None,
+            };
+            if let Some(what) = what {
+                return Err(CheckError::Filtered {
+                    publication: publication.to_string(),
+                    table: table.table.clone(),
+                    what,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// S14 to S17: the slot exists, is a pgoutput slot in `database`, is not in
+/// use, and is not invalidated. Returns its `confirmed_flush_lsn`.
+pub async fn check_slot(
+    client: &mut ReplicationClient,
+    slot: &str,
+    database: &str,
+    version_num: u32,
+) -> Result<Position, CheckError> {
+    // `conflicting` exists from 16; 17 adds `invalidation_reason`
+    let invalidated = match version_num {
+        170000.. => "wal_status = 'lost' or invalidation_reason is not null",
+        160000.. => "wal_status = 'lost' or conflicting",
+        _ => "wal_status = 'lost'",
+    };
+    let rows = select(
+        client,
+        SLOT,
+        &format!(
+            "select slot_type, plugin, database, active, active_pid, \
+             coalesce({invalidated}, false), confirmed_flush_lsn \
+             from pg_catalog.pg_replication_slots where slot_name = {}",
+            sql_literal(slot)
+        ),
+    )
+    .await?;
+    let Some(row) = rows.first() else {
+        return Err(CheckError::NoSlot {
+            slot: slot.to_string(),
+        });
+    };
+    let row = Row::new(row, SLOT);
+    let wrong = |problem: String| CheckError::WrongSlot {
+        slot: slot.to_string(),
+        database: database.to_string(),
+        problem,
+    };
+    match row.text(0)? {
+        "logical" => {}
+        kind => return Err(wrong(format!("is a {kind} slot"))),
+    }
+    match row.text(1)? {
+        "pgoutput" => {}
+        plugin => return Err(wrong(format!("uses the {plugin} plugin"))),
+    }
+    let owner = row.text(2)?;
+    if owner != database {
+        return Err(wrong(format!("belongs to database {owner}")));
+    }
+    if row.flag(3)?
+        && let Some(pid) = row.get(4)?
+    {
+        return Err(CheckError::SlotInUse {
+            slot: slot.to_string(),
+            pid: parse(pid, SLOT)?,
+        });
+    }
+    if row.flag(5)? {
+        return Err(CheckError::SlotInvalidated {
+            slot: slot.to_string(),
+        });
+    }
+    // A logical slot gets its confirmed position when it is created; only
+    // a slot still being created, and so in use, has none.
+    match row.get(6)? {
+        Some(confirmed) => parse(confirmed, SLOT),
+        None => Err(CheckError::Query {
+            purpose: SLOT,
+            reason: format!(
+                "replication slot {slot} has no confirmed_flush_lsn yet; try again once it is created"
+            ),
+        }),
+    }
+}
+
+/// The rows of `sql`, a catalog query for `purpose`.
+async fn select(
+    client: &mut ReplicationClient,
+    purpose: &'static str,
+    sql: &str,
+) -> Result<Vec<QueryRow>, CheckError> {
+    client
+        .simple_query(sql)
+        .await
+        .map_err(|error| CheckError::Query {
+            purpose,
+            reason: error.to_string(),
+        })
+}
+
+/// `text`, a value of a catalog query for `purpose`, as a `T`.
+fn parse<T: FromStr>(text: &str, purpose: &'static str) -> Result<T, CheckError> {
+    text.parse().map_err(|_| unexpected(text, purpose))
+}
+
+fn unexpected(text: &str, purpose: &'static str) -> CheckError {
+    CheckError::Query {
+        purpose,
+        reason: format!("the server answered {text:?}, which is not a value of the expected type"),
+    }
+}
+
+/// One row of a catalog query's answer, which is in text format.
+struct Row<'a> {
+    values: &'a QueryRow,
+    purpose: &'static str,
+}
+
+impl<'a> Row<'a> {
+    fn new(values: &'a QueryRow, purpose: &'static str) -> Row<'a> {
+        Row { values, purpose }
+    }
+
+    /// Column `i`, or `None` when it is NULL.
+    fn get(&self, i: usize) -> Result<Option<&'a str>, CheckError> {
+        let malformed = |reason: String| CheckError::Query {
+            purpose: self.purpose,
+            reason,
+        };
+        match self.values.get(i) {
+            None => Err(malformed(format!("the server's answer has no column {i}"))),
+            Some(None) => Ok(None),
+            Some(Some(bytes)) => std::str::from_utf8(bytes)
+                .map(Some)
+                .map_err(|_| malformed(format!("column {i} of the server's answer is not UTF-8"))),
+        }
+    }
+
+    /// Column `i`, which must not be NULL.
+    fn text(&self, i: usize) -> Result<&'a str, CheckError> {
+        self.get(i)?.ok_or_else(|| CheckError::Query {
+            purpose: self.purpose,
+            reason: format!("column {i} of the server's answer is NULL"),
+        })
+    }
+
+    /// Column `i`, a boolean (`t` or `f`).
+    fn flag(&self, i: usize) -> Result<bool, CheckError> {
+        match self.text(i)? {
+            "t" => Ok(true),
+            "f" => Ok(false),
+            other => Err(unexpected(other, self.purpose)),
+        }
+    }
+
+    /// Column `i`, parsed.
+    fn parse<T: FromStr>(&self, i: usize) -> Result<T, CheckError> {
+        parse(self.text(i)?, self.purpose)
+    }
 }
 
 #[cfg(test)]

@@ -6,9 +6,10 @@ pub mod pgoutput;
 
 use pgwire_replication::ReplicationClient;
 
-use checks::{CheckError, check_version};
+use checks::{CheckError, TableInfo, check_publication, check_slot, check_table, check_version};
 use connect::{Endpoint, classify_connect, replication_config};
 
+use super::StreamIdentity;
 use crate::config::PostgresSourceConfig;
 
 /// A checked replication session on a Postgres source. It holds the client,
@@ -16,16 +17,19 @@ use crate::config::PostgresSourceConfig;
 pub struct PostgresSource {
     #[expect(
         dead_code,
-        reason = "the session stays open for the checks and streaming that follow"
+        reason = "the session stays open for the streaming that follows"
     )]
     client: ReplicationClient,
+    identity: StreamIdentity,
+    table: TableInfo,
     endpoint: Endpoint,
     server_version: String,
 }
 
 impl PostgresSource {
     /// Connects and runs the startup checks over the one replication
-    /// session. It runs only `IDENTIFY_SYSTEM` and `SHOW`.
+    /// session, in the order server, table, publication, slot. It runs only
+    /// `IDENTIFY_SYSTEM`, `SHOW`, and `SELECT`s on the catalog.
     pub async fn connect(config: &PostgresSourceConfig) -> Result<PostgresSource, CheckError> {
         let at = Endpoint::from(&config.conn);
         let fail = |error| classify_connect(error, &at);
@@ -34,7 +38,7 @@ impl PostgresSource {
             .map_err(fail)?;
         // A gated client connects in the background; its first command
         // reports a failure to connect, log in, or open the session.
-        client.identify_system().await.map_err(fail)?;
+        let system = client.identify_system().await.map_err(fail)?;
 
         let version_num = show(&mut client, "server_version_num", "the server version").await?;
         let server_version = show(&mut client, "server_version", "the server version").await?;
@@ -52,11 +56,46 @@ impl PostgresSource {
             });
         }
 
+        let database = &config.conn.database;
+        let table = check_table(&mut client, &config.table, database, &config.slot).await?;
+        check_publication(
+            &mut client,
+            &config.publication,
+            &table,
+            &config.slot,
+            version_num,
+        )
+        .await?;
+        let confirmed = check_slot(&mut client, &config.slot, database, version_num).await?;
+
+        let identity = StreamIdentity {
+            names: vec![
+                ("system_id", system.system_id),
+                ("database", database.clone()),
+                ("table", config.table.to_string()),
+                ("slot", config.slot.clone()),
+            ],
+            timeline: system.timeline,
+            confirmed,
+        };
         Ok(PostgresSource {
             client,
+            identity,
+            table,
             endpoint: at,
             server_version,
         })
+    }
+
+    /// What this stream is: the server, database, table, and slot, the
+    /// server's timeline, and the slot's confirmed position.
+    pub fn identity(&self) -> &StreamIdentity {
+        &self.identity
+    }
+
+    /// The table, as the checks found it.
+    pub fn table(&self) -> &TableInfo {
+        &self.table
     }
 
     pub fn endpoint(&self) -> &Endpoint {
