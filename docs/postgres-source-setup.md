@@ -51,10 +51,20 @@ GRANT SELECT ON TABLE public.orders TO replicator;
 slip-stream uses. Managed providers have their own equivalent (a role
 membership, for example) instead of the attribute.
 
-Your `pg_hba.conf` must also allow this role to connect, from the machine
-slip-stream runs on, both as a normal connection to the database and in
-replication mode. The replication one is a separate line with `replication`
-in the database column. Reload the server after editing it.
+Your `pg_hba.conf` must also let this role connect to the database from the
+machine slip-stream runs on. One line for the database is enough, for
+example:
+
+```
+host  app  replicator  10.0.0.5/32  scram-sha-256
+```
+
+slip-stream opens a logical replication connection, which Postgres matches
+against the database name (or `all`), as it does a normal connection. A line
+with `replication` in the database column matches only physical replication
+connections. slip-stream does not need one, and it would let the role copy
+the whole cluster, with `pg_basebackup` for example. Reload the server after
+editing `pg_hba.conf` (`SELECT pg_reload_conf();`).
 
 Put the password in an environment variable, never in the config file.
 
