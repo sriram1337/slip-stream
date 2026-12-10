@@ -207,4 +207,6 @@ fn the_example_pipeline_loads() {
         "{stdout}"
     );
     assert!(stdout.contains("  models       2 in "), "{stdout}");
+    // locked before connecting; nothing written, since the source never answered
+    assert_eq!(fs::read(dir.join("changes.jsonl")).unwrap(), b"");
 }

@@ -21,3 +21,4 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signa
 [dev-dependencies]
 postgres = "0.19"
 tempfile = "3.27"
+tokio = { version = "1", features = ["test-util", "macros", "rt"] }

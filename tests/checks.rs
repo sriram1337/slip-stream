@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use slip_stream::position::Position;
 use slip_stream::source::postgres::PostgresSource;
 use support::pg::{PG_PASSWORD, PgServer, free_port};
-use support::stream::StreamFixture;
+use support::stream::{StreamFixture, wait_for};
 use support::*;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -291,7 +291,10 @@ fn a_table_without_large_values_needs_no_full() {
     );
     let _slot = Slot::logical(server, "s9_small");
     let f = StreamFixture::new(server, "s9_small", "s9_small", "s9_small");
-    let out = f.run_binary(Duration::from_secs(5));
+    let running = f.spawn();
+    // the header is written once the checks have passed
+    wait_for(&f, |_| true, TIMEOUT);
+    let out = running.stop();
     assert_no_secrets(&out);
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
