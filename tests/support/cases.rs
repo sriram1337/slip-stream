@@ -147,7 +147,12 @@ pub fn cases() -> Vec<Case> {
         Case {
             name: "env var not set",
             setup: |f| f.remove_env("APP_PG_PASSWORD"),
-            expect: "line 10: `password_env` in [source.app] names APP_PG_PASSWORD, which is not set",
+            expect: "line 10: `password_env` in [source.app] names an environment variable that is not set",
+        },
+        Case {
+            name: "password pasted into password_env",
+            setup: |f| f.replace("\"APP_PG_PASSWORD\"", "\"hunter2\""),
+            expect: "line 10: `password_env` in [source.app] names an environment variable that is not set",
         },
         Case {
             name: "env var empty",

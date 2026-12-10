@@ -62,7 +62,8 @@ fn is_valid_var_name(name: &str) -> bool {
 }
 
 /// Reads the variable that `key` in `label` names. Problems are reported at
-/// `name.span`, and never quote the name unless it is valid, or the value.
+/// `name.span`. They quote the name only once it is known to be a variable
+/// that is set, and never quote the value.
 pub fn read_env_secret(
     ctx: &mut Ctx<'_>,
     label: &str,
@@ -79,7 +80,14 @@ pub fn read_env_secret(
         return None;
     }
     let fault = match env.var_os(var).map(OsString::into_string) {
-        None => "is not set",
+        None => {
+            // Not echoed: an unset "name" may be a password pasted in by mistake.
+            ctx.report(
+                &name.span,
+                format!("`{key}` in {label} names an environment variable that is not set"),
+            );
+            return None;
+        }
         Some(Err(_)) => "is not valid UTF-8",
         Some(Ok(value)) if value.is_empty() => "is empty",
         Some(Ok(value)) => return Some(Secret::new(value)),
@@ -133,7 +141,7 @@ mod tests {
             problems,
             [
                 "line 2: `b` in [source.app] is not a valid environment variable name",
-                "line 3: `c` in [source.app] names UNSET, which is not set",
+                "line 3: `c` in [source.app] names an environment variable that is not set",
                 "line 4: `d` in [source.app] names EMPTY, which is empty",
                 "line 5: `e` in [source.app] names BYTES, which is not valid UTF-8",
             ]

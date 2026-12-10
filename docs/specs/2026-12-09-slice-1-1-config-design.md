@@ -137,6 +137,9 @@ the current directory. The summary prints absolute paths.
   summary shows only `user@host:port/database` for every connection.
 - A `password` key gets its own message pointing to `password_env`, rather
   than the generic unknown-key message.
+- When an `_env` field names a variable that is not set, the message does not
+  repeat the name, since it may be a password pasted in by mistake. The line
+  number points to it. (Decided by the project owner after review.)
 
 ## Models
 
@@ -173,7 +176,7 @@ Errors:
 ```
 error: /srv/slip/pipeline.toml has 2 problems
   line 7: unknown key `pasword_env` in [source.app] (did you mean `password_env`?)
-  [destination.search]: url_env names SEARCH_DATABASE_URL, which is not set
+  line 14: `url_env` in [destination.search] names an environment variable that is not set
 ```
 
 ## Kinds of config mistake
