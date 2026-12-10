@@ -1,18 +1,23 @@
 //! The kill test: a writer changes a table at random while slip-stream is
-//! killed with SIGKILL at random points and restarted. The change file must
-//! still replay to exactly the table, with every transaction in it once, in
-//! commit order. Prints its seed; `SLIP_STREAM_TEST_SEED` repeats a run.
+//! killed with SIGKILL at random points and restarted; two of the kills come
+//! just after a run has confirmed a position to the slot. The change file
+//! must still replay to exactly the table, with every transaction in it
+//! once, in commit order. Prints its seed; `SLIP_STREAM_TEST_SEED` repeats a
+//! run.
 
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use slip_stream::position::Position;
 use support::assert_no_secrets;
 use support::pg::PgServer;
 use support::stream::{
@@ -29,6 +34,64 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// Characters for text values: quotes and a backslash for the SQL and JSON
 /// escapes, a newline, and characters of two and three bytes.
 const CHARS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 '\"\\\né€";
+
+/// The kills that come as soon as the run has moved the slot, by index:
+/// each restart after one finds the slot inside the file, and one that
+/// confirmed a position before its marker left the process's buffer finds
+/// the slot past the file. The other kills come 50–500 ms after the start.
+const AFTER_MOVE: [usize; 2] = [1, 5];
+/// The longest a run gets to move the slot.
+const MOVE_TIMEOUT: Duration = Duration::from_secs(3);
+/// For pacing the writer: about how long a restart takes before it streams,
+/// and how long a run then takes to confirm a position to the slot, which
+/// it does once per status interval of 1 s.
+const RESTART: Duration = Duration::from_millis(100);
+const CONFIRMS: Duration = Duration::from_millis(1100);
+
+/// When a run is killed.
+enum Kill {
+    /// As soon as the slot's confirmed position is past where it was.
+    AfterMove,
+    /// This long after the start.
+    After(Duration),
+}
+
+/// About how long `kills` take.
+fn expected(kills: &[Kill]) -> Duration {
+    kills
+        .iter()
+        .map(|kill| match kill {
+            Kill::AfterMove => RESTART + CONFIRMS,
+            Kill::After(delay) => RESTART + *delay,
+        })
+        .sum()
+}
+
+/// The slot's confirmed position.
+fn slot_position(admin: &mut postgres::Client) -> Position {
+    let text: String = admin
+        .query_one(
+            "select confirmed_flush_lsn::text from pg_replication_slots where slot_name = 'kill_t'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    text.parse().unwrap()
+}
+
+/// Polls until the slot's confirmed position is past `before`; panics,
+/// naming the seed, after `MOVE_TIMEOUT`. Polls often: a confirmed marker
+/// leaves the process's buffer within milliseconds under load.
+fn wait_slot_past(admin: &mut postgres::Client, before: Position, seed: u64) {
+    let deadline = Instant::now() + MOVE_TIMEOUT;
+    while slot_position(admin) <= before {
+        assert!(
+            Instant::now() < deadline,
+            "seed {seed}: slip-stream did not move the slot past {before} within {MOVE_TIMEOUT:?} of starting"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
 
 /// Rows by key text, each value as `::text` gives it.
 type Rows = BTreeMap<String, Vec<Option<String>>>;
@@ -52,32 +115,61 @@ fn kills_at_random_points_lose_and_repeat_nothing() {
     let f = StreamFixture::new(server, "kill_t", "kill_t", "kill_t");
 
     let mut workload = Workload::generate(&mut rng);
-    let delays: Vec<Duration> = (0..KILLS)
-        .map(|_| Duration::from_millis(rng.range(50, 500) as u64))
+    let kills: Vec<Kill> = (0..KILLS)
+        .map(|i| {
+            if AFTER_MOVE.contains(&i) {
+                Kill::AfterMove
+            } else {
+                Kill::After(Duration::from_millis(rng.range(50, 500) as u64))
+            }
+        })
         .collect();
-    // Spread over the time the kills take, so that each kill comes while
-    // changes stream in, rather than after slip-stream has caught up.
-    let spacing = delays.iter().sum::<Duration>() / TRANSACTIONS as u32;
+    // When the writer is to be done, in milliseconds after `start`: the end
+    // of the kills, as far as the killer can tell. The writer spreads its
+    // transactions up to it, so that every kill comes while changes stream
+    // in; it is always past the next kill.
+    let start = Instant::now();
+    let finish_by = Arc::new(AtomicU64::new(0));
+    let finish_after = |rest: Duration| {
+        let at = start.elapsed() + rest;
+        finish_by.store(at.as_millis() as u64, Ordering::Relaxed);
+    };
+    finish_after(expected(&kills));
     let sql = std::mem::take(&mut workload.sql);
     let mut client = server.admin();
     let (done, finished) = mpsc::channel();
-    let writer = thread::spawn(move || {
-        let start = Instant::now();
-        for (i, sql) in sql.iter().enumerate() {
-            let due = start + spacing * i as u32;
-            if let Some(wait) = due.checked_duration_since(Instant::now()) {
-                thread::sleep(wait);
+    let writer = {
+        let finish_by = finish_by.clone();
+        thread::spawn(move || {
+            for (i, sql) in sql.iter().enumerate() {
+                let end = Duration::from_millis(finish_by.load(Ordering::Relaxed));
+                let due = start + end * i as u32 / TRANSACTIONS as u32;
+                if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                    thread::sleep(wait);
+                }
+                if let Err(error) = client.batch_execute(sql) {
+                    panic!("the writer's transaction {i} failed: {error}");
+                }
             }
-            if let Err(error) = client.batch_execute(sql) {
-                panic!("the writer's transaction {i} failed: {error}");
-            }
-        }
-        let _ = done.send(());
-    });
+            let _ = done.send(());
+        })
+    };
 
-    for delay in delays {
+    let mut admin = server.admin();
+    let mut in_flight = 0;
+    for (i, kill) in kills.iter().enumerate() {
+        finish_after(expected(&kills[i..]));
+        let before = slot_position(&mut admin);
         let running = f.spawn();
-        thread::sleep(delay);
+        match kill {
+            Kill::AfterMove => {
+                wait_slot_past(&mut admin, before, seed);
+                if !writer.is_finished() {
+                    in_flight += 1;
+                }
+            }
+            Kill::After(delay) => thread::sleep(*delay),
+        }
         running.kill();
         wait_slot_inactive(server, "kill_t");
     }
@@ -135,7 +227,8 @@ fn kills_at_random_points_lose_and_repeat_nothing() {
         );
     }
     eprintln!(
-        "seed {seed}: {KILLS} kills, {} transactions, {} rows, in {:.2?}",
+        "seed {seed}: {KILLS} kills, {in_flight} of {} after the slot moved with the writer still writing; {} transactions, {} rows, in {:.2?}",
+        AFTER_MOVE.len(),
         commits.len(),
         rows.len(),
         started.elapsed()
