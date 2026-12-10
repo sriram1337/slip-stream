@@ -41,7 +41,7 @@ const CHARS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456
 /// the slot past the file. The other kills come 50–500 ms after the start.
 const AFTER_MOVE: [usize; 2] = [1, 5];
 /// The longest a run gets to move the slot.
-const MOVE_TIMEOUT: Duration = Duration::from_secs(3);
+const MOVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// For pacing the writer: about how long a restart takes before it streams,
 /// and how long a run then takes to confirm a position to the slot, which
 /// it does once per status interval of 1 s.

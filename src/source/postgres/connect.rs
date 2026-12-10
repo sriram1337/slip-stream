@@ -12,7 +12,7 @@ use crate::config::{PostgresConn, PostgresSourceConfig, RootCert, SslMode, Tls};
 
 /// Session settings pinned so the text form of values never depends on the
 /// server's defaults.
-const OPTIONS: &str = "-c DateStyle=ISO -c IntervalStyle=postgres -c TimeZone=UTC -c extra_float_digits=3 -c bytea_output=hex";
+const OPTIONS: &str = "-c DateStyle=ISO -c IntervalStyle=postgres -c TimeZone=UTC -c extra_float_digits=3 -c bytea_output=hex -c lc_monetary=C";
 const APPLICATION_NAME: &str = "slip-stream";
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -259,7 +259,7 @@ mod tests {
         assert_eq!(
             cfg.options.as_deref(),
             Some(
-                "-c DateStyle=ISO -c IntervalStyle=postgres -c TimeZone=UTC -c extra_float_digits=3 -c bytea_output=hex"
+                "-c DateStyle=ISO -c IntervalStyle=postgres -c TimeZone=UTC -c extra_float_digits=3 -c bytea_output=hex -c lc_monetary=C"
             )
         );
         assert_eq!(cfg.status_interval, Duration::from_secs(1));

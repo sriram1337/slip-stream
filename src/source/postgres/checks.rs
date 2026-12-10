@@ -68,6 +68,9 @@ pub enum CheckError {
     NoKey { table: TableName },
     /// S8
     IdentityNothing { table: TableName },
+    /// S8: the index a replica identity names was dropped. `primary` says
+    /// whether the table has a primary key.
+    IdentityIndexGone { table: TableName, primary: bool },
     /// S9
     LargeValues {
         table: TableName,
@@ -167,6 +170,17 @@ impl fmt::Display for CheckError {
                 "{table} has REPLICA IDENTITY NOTHING, so Postgres rejects its updates and deletes once it is published\n  ALTER TABLE {} REPLICA IDENTITY DEFAULT;",
                 table.sql()
             ),
+            CheckError::IdentityIndexGone { table, primary } => {
+                let sql = table.sql();
+                write!(
+                    f,
+                    "{table} has no key: its replica identity index no longer exists, so Postgres rejects its updates and deletes once it is published\n  ALTER TABLE {sql} REPLICA IDENTITY DEFAULT;"
+                )?;
+                if !primary {
+                    write!(f, "\n  ALTER TABLE {sql} ADD PRIMARY KEY (<columns>);")?;
+                }
+                Ok(())
+            }
             CheckError::LargeValues {
                 table,
                 columns,
@@ -400,18 +414,24 @@ pub async fn check_table(
         }
     }
 
-    let key = match identity {
-        "n" => {
+    let key = match (identity, &replident) {
+        ("n", _) => {
             return Err(CheckError::IdentityNothing {
                 table: table.clone(),
             });
         }
-        "i" => replident.as_ref().map(|(_, key)| key.clone()),
-        _ => primary.clone(),
+        ("i", Some((_, key))) => key.clone(),
+        // the index was dropped; the identity still says "index"
+        ("i", None) => {
+            return Err(CheckError::IdentityIndexGone {
+                table: table.clone(),
+                primary: primary.is_some(),
+            });
+        }
+        _ => primary.clone().ok_or_else(|| CheckError::NoKey {
+            table: table.clone(),
+        })?,
     };
-    let key = key.ok_or_else(|| CheckError::NoKey {
-        table: table.clone(),
-    })?;
 
     let full = identity == "f";
     let large: Vec<String> = columns
@@ -889,6 +909,20 @@ mod tests {
                     table: orders.clone(),
                 },
                 "public.orders has REPLICA IDENTITY NOTHING, so Postgres rejects its updates and deletes once it is published\n  ALTER TABLE public.orders REPLICA IDENTITY DEFAULT;",
+            ),
+            (
+                CheckError::IdentityIndexGone {
+                    table: orders.clone(),
+                    primary: true,
+                },
+                "public.orders has no key: its replica identity index no longer exists, so Postgres rejects its updates and deletes once it is published\n  ALTER TABLE public.orders REPLICA IDENTITY DEFAULT;",
+            ),
+            (
+                CheckError::IdentityIndexGone {
+                    table: spaced.clone(),
+                    primary: false,
+                },
+                "Sales.Order Lines has no key: its replica identity index no longer exists, so Postgres rejects its updates and deletes once it is published\n  ALTER TABLE \"Sales\".\"Order Lines\" REPLICA IDENTITY DEFAULT;\n  ALTER TABLE \"Sales\".\"Order Lines\" ADD PRIMARY KEY (<columns>);",
             ),
             (
                 CheckError::LargeValues {

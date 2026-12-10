@@ -245,6 +245,41 @@ fn replica_identity_nothing_is_s8() {
     );
 }
 
+/// Dropping the index a replica identity names leaves the identity on
+/// "index", with no index. A primary key alone does not fix that.
+#[test]
+fn a_dropped_identity_index_is_s8() {
+    let server = PgServer::shared();
+    setup(
+        server,
+        "create table s8_gone (id bigint primary key, ref bigint not null);
+         create unique index s8_gone_ref on s8_gone (ref);
+         alter table s8_gone replica identity using index s8_gone_ref;
+         drop index s8_gone_ref;
+         create table s8_gone_nopk (ref bigint not null);
+         create unique index s8_gone_nopk_ref on s8_gone_nopk (ref);
+         alter table s8_gone_nopk replica identity using index s8_gone_nopk_ref;
+         drop index s8_gone_nopk_ref;",
+    );
+    let f = StreamFixture::new(server, "s8_gone", "s8_gone", "s8_gone");
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert!(
+        stderr.ends_with(
+            "error: public.s8_gone has no key: its replica identity index no longer exists, so Postgres rejects its updates and deletes once it is published\n  ALTER TABLE public.s8_gone REPLICA IDENTITY DEFAULT;\n"
+        ),
+        "{stderr}"
+    );
+
+    let f = StreamFixture::new(server, "s8_gone_nopk", "s8_gone_nopk", "s8_gone_nopk");
+    let stderr = failed(&f.run_binary(TIMEOUT));
+    assert!(
+        stderr.ends_with(
+            "error: public.s8_gone_nopk has no key: its replica identity index no longer exists, so Postgres rejects its updates and deletes once it is published\n  ALTER TABLE public.s8_gone_nopk REPLICA IDENTITY DEFAULT;\n  ALTER TABLE public.s8_gone_nopk ADD PRIMARY KEY (<columns>);\n"
+        ),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn large_values_without_full_is_s9() {
     let server = PgServer::shared();

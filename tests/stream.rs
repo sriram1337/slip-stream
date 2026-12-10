@@ -742,7 +742,7 @@ fn a_slot_made_before_its_publication() {
         let stderr = failed(&running.wait(TIMEOUT));
         assert!(
             stderr.ends_with(
-                "\nerror: replication slot e2e_early was created before publication e2e_early, so Postgres cannot read it past that point. Recreate the slot:\n  SELECT pg_drop_replication_slot('e2e_early');\n  SELECT pg_create_logical_replication_slot('e2e_early', 'pgoutput');\n  If the change file already has changes, start a new file too.\n"
+                "\nerror: publication e2e_early does not exist for a change in slot e2e_early: the publication was dropped, or the slot was created before it. Postgres cannot read the slot past that change. Create the publication if it is missing, then recreate the slot:\n  SELECT pg_drop_replication_slot('e2e_early');\n  SELECT pg_create_logical_replication_slot('e2e_early', 'pgoutput');\n  If the change file already has changes, start a new file too.\n"
             ),
             "{stderr}"
         );

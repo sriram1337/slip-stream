@@ -34,8 +34,10 @@ pub enum StreamError {
     Decode { position: Position, detail: String },
     /// R4
     KeyChanged { table: TableName, column: String },
-    /// R5
-    SlotBeforePublication { slot: String, publication: String },
+    /// R5: the publication does not exist for a change the slot holds: it
+    /// was dropped, or the slot was created before it. Postgres 14 to 17
+    /// fail so; 18 and later skip such changes with a warning.
+    PublicationMissing { slot: String, publication: String },
 }
 
 impl fmt::Display for StreamError {
@@ -60,9 +62,9 @@ impl fmt::Display for StreamError {
                 f,
                 "{table}: key column {column} was dropped or changed while slip-stream was running; this is not supported yet"
             ),
-            StreamError::SlotBeforePublication { slot, publication } => write!(
+            StreamError::PublicationMissing { slot, publication } => write!(
                 f,
-                "replication slot {slot} was created before publication {publication}, so Postgres cannot read it past that point. Recreate the slot:\n  SELECT pg_drop_replication_slot('{slot}');\n  SELECT pg_create_logical_replication_slot('{slot}', 'pgoutput');\n  If the change file already has changes, start a new file too."
+                "publication {publication} does not exist for a change in slot {slot}: the publication was dropped, or the slot was created before it. Postgres cannot read the slot past that change. Create the publication if it is missing, then recreate the slot:\n  SELECT pg_drop_replication_slot('{slot}');\n  SELECT pg_create_logical_replication_slot('{slot}', 'pgoutput');\n  If the change file already has changes, start a new file too."
             ),
         }
     }
@@ -1197,11 +1199,11 @@ mod tests {
                 "public.orders: key column id was dropped or changed while slip-stream was running; this is not supported yet",
             ),
             (
-                StreamError::SlotBeforePublication {
+                StreamError::PublicationMissing {
                     slot: "slot_a".into(),
                     publication: "pub_a".into(),
                 },
-                "replication slot slot_a was created before publication pub_a, so Postgres cannot read it past that point. Recreate the slot:\n  SELECT pg_drop_replication_slot('slot_a');\n  SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  If the change file already has changes, start a new file too.",
+                "publication pub_a does not exist for a change in slot slot_a: the publication was dropped, or the slot was created before it. Postgres cannot read the slot past that change. Create the publication if it is missing, then recreate the slot:\n  SELECT pg_drop_replication_slot('slot_a');\n  SELECT pg_create_logical_replication_slot('slot_a', 'pgoutput');\n  If the change file already has changes, start a new file too.",
             ),
         ];
         for (error, expected) in cases {

@@ -15,8 +15,10 @@ pub const PG_PASSWORD: &str = "pw-pg-5e1d";
 
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Stops Postgres and deletes the folder once stdin closes.
-const WRAPPER: &str = r#"bin=$0; dir=$1; shift; "$bin/postgres" -D "$dir/data" "$@" >"$dir/log" 2>&1 & pg=$!; read _; kill -INT $pg; wait $pg; rm -rf "$dir""#;
+/// Stops Postgres and deletes the folder once stdin closes. It ignores
+/// SIGINT, so a Ctrl-C of the test run, which reaches the whole process
+/// group, does not end it before it deletes the folder.
+const WRAPPER: &str = r#"bin=$0; dir=$1; shift; "$bin/postgres" -D "$dir/data" "$@" >"$dir/log" 2>&1 & pg=$!; trap '' INT; read _; kill -INT $pg; wait $pg; rm -rf "$dir""#;
 
 pub struct PgServer {
     pub port: u16,

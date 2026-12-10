@@ -49,7 +49,8 @@ GRANT SELECT ON TABLE public.orders TO replicator;
 
 `REPLICATION` is a highly privileged attribute. Use it only on the role
 slip-stream uses. Managed providers have their own equivalent (a role
-membership, for example) instead of the attribute.
+membership, for example) instead of the attribute. Slice 4.10 will cover
+them.
 
 Your `pg_hba.conf` must also let this role connect to the database from the
 machine slip-stream runs on. One line for the database is enough, for
@@ -136,8 +137,8 @@ CREATE PUBLICATION slip_stream FOR TABLE public.orders;
 
 By default a publication publishes all four operations: insert, update,
 delete, and truncate. slip-stream needs all four, and refuses a publication
-that leaves one out. On Postgres 15 and later, publish the whole table: slip-stream refuses a
-publication with a row filter or a column list on it.
+that leaves one out. On Postgres 15 and later, publish the whole table:
+slip-stream refuses a publication with a row filter or a column list on it.
 
 ## 6. Create the slot, last
 
@@ -186,13 +187,14 @@ This takes a reload, not a restart (`SELECT pg_reload_conf();`). Without a
 unit the value is in megabytes. The default, `-1`, means no limit.
 
 The cap applies to every slot on the server, not just slip-stream's, and each
-slot is measured against it separately: a slot whose `restart_lsn` falls more
-than that far behind the current WAL position may lose its WAL. When that
-happens the slot's `wal_status` becomes `lost` and the slot cannot be used
-again. slip-stream then refuses to start, because the changes since are lost.
-The fix is a new slot (step 6) and a new output file. Pick a size you can
-afford on the disk, and long enough to cover the longest time slip-stream might
-be stopped.
+slot is measured against it separately. It is not an instant cutoff: Postgres
+applies it at each checkpoint, to the WAL files kept in `pg_wal`. A slot whose
+`restart_lsn` has fallen more than that far behind the current WAL position by
+then may lose WAL it still needs. When that happens the slot's `wal_status`
+becomes `lost` and the slot cannot be used again. slip-stream then refuses to
+start, because the changes since are lost. The fix is a new slot (step 6) and
+a new output file. Pick a size you can afford on the disk, and long enough to
+cover the longest time slip-stream might be stopped.
 
 ## 8. See how much WAL a slot is holding
 
@@ -207,7 +209,8 @@ WHERE slot_name = 'slip_stream_app';
 ```
 
 - `held` is how far the slot's `restart_lsn` is behind the current WAL
-  position, in bytes of WAL the slot is keeping.
+  position: about how much WAL the slot is keeping, as a readable size such as
+  `120 MB`.
 - `wal_status` is `reserved` or `extended` while the WAL is kept, `unreserved`
   when some of it is about to be removed, and `lost` when the slot is no
   longer usable.
@@ -216,6 +219,9 @@ WHERE slot_name = 'slip_stream_app';
   lost slots.
 
 Watch `held` and `wal_status` on any slot that is stopped.
+
+On a standby, `pg_current_wal_lsn()` fails because the server is in recovery.
+Use `pg_last_wal_replay_lsn()` in its place there.
 
 ## The config
 

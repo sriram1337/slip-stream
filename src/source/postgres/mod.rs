@@ -218,6 +218,11 @@ impl Source for PostgresSource {
             // The one await, so that `next` is cancel-safe: the client's
             // channel keeps an event until `recv` returns it, and the mapper
             // and the queue keep everything after that.
+            // One gap: once the worker has ended, `recv` takes its handle and
+            // awaits its result. If that await is cancelled, the worker's
+            // real error is lost, and the next `recv` says only "replication
+            // worker already joined". Closing it needs a change in
+            // pgwire-replication.
             let event = match self.client.recv().await {
                 Ok(Some(event)) => event,
                 Ok(None) => {
@@ -260,12 +265,13 @@ impl Source for PostgresSource {
     }
 }
 
-/// What an error from the replication session means. A slot created before
-/// its publication fails with "publication ... does not exist" (42704) once
-/// Postgres decodes a change; anything else ends the stream.
+/// What an error from the replication session means. A change for which the
+/// publication does not exist, because it was dropped or created after the
+/// slot, fails with "publication ... does not exist" (42704) once Postgres
+/// decodes it; anything else ends the stream.
 fn stream_error(error: PgWireError, at: &Endpoint, slot: &str, publication: &str) -> StreamError {
     if sqlstate(&error) == Some("42704") && error.to_string().contains("publication") {
-        return StreamError::SlotBeforePublication {
+        return StreamError::PublicationMissing {
             slot: slot.to_string(),
             publication: publication.to_string(),
         };
@@ -345,7 +351,7 @@ mod tests {
             PgWireError::Server("publication \"pub_a\" does not exist (SQLSTATE 42704)".into());
         let error = stream_error(missing, &at(), "slot_a", "pub_a");
         assert!(
-            matches!(&error, StreamError::SlotBeforePublication { slot, publication }
+            matches!(&error, StreamError::PublicationMissing { slot, publication }
                 if slot == "slot_a" && publication == "pub_a"),
             "{error:?}"
         );
