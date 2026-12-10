@@ -60,6 +60,36 @@ pub fn cases() -> Vec<Case> {
             expect: "line 9: `user` in [source.app] must not be empty",
         },
         Case {
+            name: "invalid slot name",
+            setup: |f| f.replace("\"slip_stream_app\"", "\"my-slot\""),
+            expect: "line 13: `slot` in [source.app] is not a valid slot name: use lowercase letters, digits, or underscores, at most 63 characters",
+        },
+        Case {
+            name: "invalid publication name",
+            setup: |f| f.replace("\"slip_stream\"\n", "\"Slip\"\n"),
+            expect: "line 12: `publication` in [source.app] is not a valid publication name: use lowercase letters, digits, or underscores, at most 63 characters",
+        },
+        Case {
+            name: "invalid table",
+            setup: |f| f.replace("\"public.orders\"", "\"a.b.c\""),
+            expect: "line 11: `table` in [source.app] must be `table` or `schema.table`, each part at most 63 bytes",
+        },
+        Case {
+            name: "missing slot",
+            setup: |f| f.replace("slot         = \"slip_stream_app\"\n", ""),
+            expect: "line 4: [source.app] is missing required key `slot`",
+        },
+        Case {
+            name: "table on a destination",
+            setup: |f| {
+                f.replace(
+                    "url_env = \"SEARCH_DATABASE_URL\"\n",
+                    "url_env = \"SEARCH_DATABASE_URL\"\ntable = \"t\"\n",
+                )
+            },
+            expect: "line 18: unknown key `table` in [destination.search]",
+        },
+        Case {
             name: "no source",
             setup: |f| f.replace(SOURCE_BLOCK, ""),
             expect: "no source configured: add a [source.<name>] section",
@@ -72,12 +102,12 @@ pub fn cases() -> Vec<Case> {
                     &format!("{DESTINATION_BLOCK}\n[source.billing]\nkind = \"postgres\"\n"),
                 )
             },
-            expect: "line 16: only one source is allowed; found 2: [source.app], [source.billing]",
+            expect: "line 19: only one source is allowed; found 2: [source.app], [source.billing]",
         },
         Case {
             name: "entry is not a table",
             setup: |f| f.replace(DESTINATION_BLOCK, "[destination]\nsearch = \"pg\"\n"),
-            expect: "line 13: [destination.search] must be a table",
+            expect: "line 16: [destination.search] must be a table",
         },
         Case {
             name: "unnamed source section",
@@ -92,7 +122,7 @@ pub fn cases() -> Vec<Case> {
                     "[destination]\nkind = \"jsonl\"\npath = \"./out.jsonl\"\n",
                 )
             },
-            expect: "line 12: [destination] needs a name: write it as [destination.<name>]",
+            expect: "line 15: [destination] needs a name: write it as [destination.<name>]",
         },
         Case {
             name: "invalid source name",
@@ -102,7 +132,7 @@ pub fn cases() -> Vec<Case> {
         Case {
             name: "unknown kind",
             setup: |f| f.replace("kind    = \"postgres\"", "kind    = \"postgress\""),
-            expect: "line 13: unknown kind `postgress` in [destination.search] (did you mean `postgres`?); valid kinds: jsonl, postgres",
+            expect: "line 16: unknown kind `postgress` in [destination.search] (did you mean `postgres`?); valid kinds: jsonl, postgres",
         },
         Case {
             name: "mixed connection settings",
@@ -112,12 +142,12 @@ pub fn cases() -> Vec<Case> {
                     "url_env = \"SEARCH_DATABASE_URL\"\nhost = \"pg\"",
                 )
             },
-            expect: "line 12: [destination.search] mixes connection settings: use `url_env` alone, or `url`, or `host`, `database`, and `user`",
+            expect: "line 15: [destination.search] mixes connection settings: use `url_env` alone, or `url`, or `host`, `database`, and `user`",
         },
         Case {
             name: "no connection settings",
             setup: |f| f.replace("url_env = \"SEARCH_DATABASE_URL\"\n", ""),
-            expect: "line 12: [destination.search] has no connection settings: set `url_env`, or `url`, or `host`, `database`, and `user`",
+            expect: "line 15: [destination.search] has no connection settings: set `url_env`, or `url`, or `host`, `database`, and `user`",
         },
         Case {
             name: "password key",
@@ -137,7 +167,7 @@ pub fn cases() -> Vec<Case> {
                     "url = \"postgres://search:hunter2@pg.example.com/search\"",
                 )
             },
-            expect: "line 14: the `url` in [destination.search] contains a password: put the password in an environment variable and name it with `password_env`",
+            expect: "line 17: the `url` in [destination.search] contains a password: put the password in an environment variable and name it with `password_env`",
         },
         Case {
             name: "invalid env var name",
@@ -172,7 +202,7 @@ pub fn cases() -> Vec<Case> {
                     "mysql://search:pw-dst-91c2@pg.example.com/search",
                 )
             },
-            expect: "line 14: SEARCH_DATABASE_URL (named by `url_env` in [destination.search]) is not a valid postgres:// URL",
+            expect: "line 17: SEARCH_DATABASE_URL (named by `url_env` in [destination.search]) is not a valid postgres:// URL",
         },
         Case {
             name: "url_env without database",
@@ -182,7 +212,7 @@ pub fn cases() -> Vec<Case> {
                     "postgres://search:pw-dst-91c2@pg.example.com",
                 )
             },
-            expect: "line 14: SEARCH_DATABASE_URL (named by `url_env` in [destination.search]) does not name a database",
+            expect: "line 17: SEARCH_DATABASE_URL (named by `url_env` in [destination.search]) does not name a database",
         },
         Case {
             name: "state_dir is a file",
@@ -239,7 +269,7 @@ pub fn cases() -> Vec<Case> {
                     "[destination.out]\nkind = \"jsonl\"\npath = \"./missing/changes.jsonl\"\n",
                 )
             },
-            expect: "line 14: `path` {dir}/missing/changes.jsonl in [destination.out] is in a folder that does not exist",
+            expect: "line 17: `path` {dir}/missing/changes.jsonl in [destination.out] is in a folder that does not exist",
         },
         Case {
             name: "jsonl path is a folder",
@@ -249,7 +279,7 @@ pub fn cases() -> Vec<Case> {
                     "[destination.out]\nkind = \"jsonl\"\npath = \"./models\"\n",
                 )
             },
-            expect: "line 14: `path` {dir}/models in [destination.out] is a folder",
+            expect: "line 17: `path` {dir}/models in [destination.out] is a folder",
         },
     ]
 }

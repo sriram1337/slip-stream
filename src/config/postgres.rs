@@ -53,8 +53,9 @@ pub fn parse_postgres(
     ctx: &mut Ctx<'_>,
     section: &Section<'_, '_>,
     env: &dyn Env,
+    extra_keys: &[&str],
 ) -> Option<PostgresConn> {
-    section.finish(ctx, POSTGRES_KEYS);
+    section.finish(ctx, &[POSTGRES_KEYS, extra_keys].concat());
     let label = section.label();
     if let Some(span) = section.key_span("password") {
         ctx.report(
@@ -288,6 +289,7 @@ mod tests {
             &mut ctx,
             &Section::new("[source.app]", Some(0..0), &table),
             &env,
+            &[],
         );
         (
             conn,

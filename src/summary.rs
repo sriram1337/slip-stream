@@ -11,7 +11,7 @@ type Row = [String; 4];
 
 pub fn render(pipeline: &Pipeline) -> String {
     let source = match &pipeline.source.kind {
-        SourceKind::Postgres(conn) => postgres_row(&pipeline.source.name, conn),
+        SourceKind::Postgres(source) => postgres_row(&pipeline.source.name, &source.conn),
     };
     let destination = match &pipeline.destination.kind {
         DestinationKind::Postgres(conn) => postgres_row(&pipeline.destination.name, conn),
@@ -45,6 +45,11 @@ pub fn render(pipeline: &Pipeline) -> String {
         out.push_str(line.trim_end());
         out.push('\n');
     }
+    let SourceKind::Postgres(source) = &pipeline.source.kind;
+    out.push_str(&format!(
+        "  {:<LABEL_WIDTH$}{}  publication {}  slot {}\n",
+        "table", source.table, source.publication, source.slot
+    ));
     out.push_str(&format!(
         "  {:<LABEL_WIDTH$}{}\n",
         "state dir",
@@ -81,7 +86,7 @@ fn postgres_row(name: &str, conn: &PostgresConn) -> Row {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Destination, Model, Source};
+    use crate::config::{Destination, Model, PostgresSourceConfig, Source, TableName};
 
     fn sample(destination: Destination, source_secret: SecretFrom) -> Pipeline {
         let model = |name: &str| Model {
@@ -95,14 +100,22 @@ mod tests {
             models_dir: "/srv/slip/models".into(),
             source: Source {
                 name: "app".into(),
-                kind: SourceKind::Postgres(PostgresConn {
-                    user: "replicator".into(),
-                    host: "db.internal".into(),
-                    port: 5432,
-                    database: "app".into(),
-                    password: None,
-                    params: vec![],
-                    secret_from: source_secret,
+                kind: SourceKind::Postgres(PostgresSourceConfig {
+                    conn: PostgresConn {
+                        user: "replicator".into(),
+                        host: "db.internal".into(),
+                        port: 5432,
+                        database: "app".into(),
+                        password: None,
+                        params: vec![],
+                        secret_from: source_secret,
+                    },
+                    table: TableName {
+                        schema: "public".into(),
+                        name: "orders".into(),
+                    },
+                    publication: "slip_stream".into(),
+                    slot: "slip_stream_app".into(),
                 }),
             },
             destination,
@@ -133,6 +146,7 @@ mod tests {
                 "loaded /srv/slip/pipeline.toml\n",
                 "  source       app     postgres  replicator@db.internal:5432/app    password from $APP_PG_PASSWORD\n",
                 "  destination  search  postgres  search@pg.example.com:5432/search  from $SEARCH_DATABASE_URL\n",
+                "  table        public.orders  publication slip_stream  slot slip_stream_app\n",
                 "  state dir    /srv/slip/state\n",
                 "  models       3 in /srv/slip/models: customers, order_lines, orders\n",
             )

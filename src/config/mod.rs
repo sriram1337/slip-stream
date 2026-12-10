@@ -11,11 +11,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use doc::{Ctx, Field, Section};
-use names::{NAME_RULE, is_valid_name};
+use names::{NAME_RULE, is_valid_name, is_valid_slot_name};
 use postgres::parse_postgres;
 use problem::suggest;
 
 pub use models::Model;
+pub use names::TableName;
 pub use postgres::{PostgresConn, SecretFrom};
 pub use problem::{LoadError, Problem};
 pub use secret::{Env, ProcessEnv, Secret};
@@ -39,7 +40,16 @@ pub struct Source {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceKind {
-    Postgres(PostgresConn),
+    Postgres(PostgresSourceConfig),
+}
+
+/// A Postgres source: the connection plus what to replicate and how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostgresSourceConfig {
+    pub conn: PostgresConn,
+    pub table: TableName,
+    pub publication: String,
+    pub slot: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +67,7 @@ pub enum DestinationKind {
 const TOP_KEYS: &[&str] = &["state_dir", "models_dir", "source", "destination"];
 const SOURCE_KINDS: &[&str] = &["postgres"];
 const DESTINATION_KINDS: &[&str] = &["jsonl", "postgres"];
+const SOURCE_KEYS: &[&str] = &["table", "publication", "slot"];
 const JSONL_KEYS: &[&str] = &["kind", "path"];
 const WRITE_CHECK: &str = ".slip-stream-write-check";
 
@@ -154,10 +165,49 @@ fn check_state_dir(ctx: &mut Ctx<'_>, field: &Field<&str>, base: &Path) -> Optio
 fn load_source(ctx: &mut Ctx<'_>, top: &Section<'_, '_>, env: &dyn Env) -> Option<Source> {
     let (name, section) = single_entry(ctx, top, "source")?;
     let kind = match entry_kind(ctx, &section, SOURCE_KINDS)? {
-        "postgres" => SourceKind::Postgres(parse_postgres(ctx, &section, env)?),
+        "postgres" => SourceKind::Postgres(load_postgres_source(ctx, &section, env)?),
         other => unreachable!("`{other}` is not in SOURCE_KINDS"),
     };
     Some(Source { name: name?, kind })
+}
+
+/// The connection, table, publication, and slot of a `postgres` source. All
+/// are checked before giving up on any of them.
+fn load_postgres_source(
+    ctx: &mut Ctx<'_>,
+    section: &Section<'_, '_>,
+    env: &dyn Env,
+) -> Option<PostgresSourceConfig> {
+    let conn = parse_postgres(ctx, section, env, SOURCE_KEYS);
+    let label = section.label();
+    let table = section.required_string(ctx, "table").and_then(|field| {
+        TableName::parse(field.value).or_else(|| {
+            ctx.report(
+                &field.span,
+                format!("`table` in {label} must be `table` or `schema.table`, each part at most 63 bytes"),
+            );
+            None
+        })
+    });
+    let mut identifier = |key: &str, what: &str| {
+        let field = section.required_string(ctx, key)?;
+        if is_valid_slot_name(field.value) {
+            return Some(field.value.to_string());
+        }
+        ctx.report(
+            &field.span,
+            format!("`{key}` in {label} is not a valid {what} name: use lowercase letters, digits, or underscores, at most 63 characters"),
+        );
+        None
+    };
+    let publication = identifier("publication", "publication");
+    let slot = identifier("slot", "slot");
+    Some(PostgresSourceConfig {
+        conn: conn?,
+        table: table?,
+        publication: publication?,
+        slot: slot?,
+    })
 }
 
 fn load_destination(
@@ -169,7 +219,7 @@ fn load_destination(
     let (name, section) = single_entry(ctx, top, "destination")?;
     let kind = match entry_kind(ctx, &section, DESTINATION_KINDS)? {
         "jsonl" => load_jsonl(ctx, &section, base)?,
-        "postgres" => DestinationKind::Postgres(parse_postgres(ctx, &section, env)?),
+        "postgres" => DestinationKind::Postgres(parse_postgres(ctx, &section, env, &[])?),
         other => unreachable!("`{other}` is not in DESTINATION_KINDS"),
     };
     Some(Destination { name: name?, kind })

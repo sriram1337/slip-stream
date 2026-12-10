@@ -22,14 +22,22 @@ fn the_valid_fixture_loads() {
         p.source,
         Source {
             name: "app".into(),
-            kind: SourceKind::Postgres(PostgresConn {
-                user: "replicator".into(),
-                host: "db.internal".into(),
-                port: 5432,
-                database: "app".into(),
-                password: Some(Secret::new(SOURCE_PASSWORD.into())),
-                params: vec![],
-                secret_from: SecretFrom::PasswordEnv("APP_PG_PASSWORD".into()),
+            kind: SourceKind::Postgres(PostgresSourceConfig {
+                conn: PostgresConn {
+                    user: "replicator".into(),
+                    host: "db.internal".into(),
+                    port: 5432,
+                    database: "app".into(),
+                    password: Some(Secret::new(SOURCE_PASSWORD.into())),
+                    params: vec![],
+                    secret_from: SecretFrom::PasswordEnv("APP_PG_PASSWORD".into()),
+                },
+                table: TableName {
+                    schema: "public".into(),
+                    name: "orders".into(),
+                },
+                publication: "slip_stream".into(),
+                slot: "slip_stream_app".into(),
             })
         }
     );
@@ -123,7 +131,7 @@ fn inline_and_dotted_sections_load_like_headers() {
     let mut f = Fixture::valid();
     f.set_config(concat!(
         "state_dir = \"./state\"\nmodels_dir = \"./models\"\n",
-        "source = { app = { kind = \"postgres\", host = \"db.internal\", port = 5432, database = \"app\", user = \"replicator\", password_env = \"APP_PG_PASSWORD\" } }\n",
+        "source = { app = { kind = \"postgres\", host = \"db.internal\", port = 5432, database = \"app\", user = \"replicator\", password_env = \"APP_PG_PASSWORD\", table = \"public.orders\", publication = \"slip_stream\", slot = \"slip_stream_app\" } }\n",
         "destination.search.kind = \"postgres\"\ndestination.search.url_env = \"SEARCH_DATABASE_URL\"\n",
     ));
     let expected = Fixture::valid().load().unwrap();
