@@ -1,0 +1,46 @@
+# Runs the test suite against one Postgres major, inside Linux:
+#
+#   docker compose run --rm pg18                         # whole suite on 18
+#   docker compose run --rm pg16 cargo test --test stream  # one test binary
+#
+# Services pg14 to pg19 differ only in SLIP_STREAM_PG_BIN. The source is
+# mounted read-only; build output and the cargo cache live in named volumes,
+# so later runs only recompile what changed. `docker compose down -v` drops
+# them.
+
+x-test: &test
+  build:
+    context: docker
+    dockerfile: test.Dockerfile
+  image: slip-stream-test
+  init: true
+  shm_size: 1g
+  volumes:
+    - .:/src:ro
+    - cargo-home:/home/tester/.cargo
+    - target:/target
+  command: ["cargo", "test", "--locked"]
+
+services:
+  pg14:
+    <<: *test
+    environment: { SLIP_STREAM_PG_BIN: /usr/lib/postgresql/14/bin }
+  pg15:
+    <<: *test
+    environment: { SLIP_STREAM_PG_BIN: /usr/lib/postgresql/15/bin }
+  pg16:
+    <<: *test
+    environment: { SLIP_STREAM_PG_BIN: /usr/lib/postgresql/16/bin }
+  pg17:
+    <<: *test
+    environment: { SLIP_STREAM_PG_BIN: /usr/lib/postgresql/17/bin }
+  pg18:
+    <<: *test
+    environment: { SLIP_STREAM_PG_BIN: /usr/lib/postgresql/18/bin }
+  pg19:
+    <<: *test
+    environment: { SLIP_STREAM_PG_BIN: /usr/lib/postgresql/19/bin }
+
+volumes:
+  cargo-home:
+  target:
