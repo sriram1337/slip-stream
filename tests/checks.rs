@@ -664,11 +664,19 @@ fn passing_checks_give_the_key_and_the_stream_identity() {
 #[test]
 fn a_table_name_with_a_backslash_is_found_without_standard_conforming_strings() {
     let server = PgServer::shared();
+    // Postgres 19 refuses `standard_conforming_strings = off` ("non-standard
+    // string literals are not supported"), so from 19 the name is looked up
+    // with the setting on, the only way it can be.
+    let scs_off = if server.version_num < 190000 {
+        "alter role scs_off set standard_conforming_strings = off;"
+    } else {
+        ""
+    };
     setup(
         server,
         &format!(
             r#"create role scs_off login replication password '{PG_PASSWORD}';
-               alter role scs_off set standard_conforming_strings = off;
+               {scs_off}
                create table "back\slash" (id bigint primary key, n int);"#
         ),
     );
